@@ -1,0 +1,33 @@
+{
+  "name": "cursor-thread-atlas",
+  "version": "0.0.0",
+  "private": true,
+  "packageManager": "pnpm@9.12.3",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "lint": "pnpm -r --if-present lint",
+    "format": "pnpm -r --if-present format",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "build": "pnpm -r --if-present build",
+    "test": "pnpm -r --if-present test",
+    "package:vsix": "pnpm -C apps/extension run --if-present package:vsix",
+    "dev:extension": "pnpm -C apps/extension run --if-present dev",
+    "dev:web": "pnpm -C apps/dashboard run --if-present dev",
+    "deploy:web": "pnpm -C apps/dashboard run --if-present deploy",
+    "infra:up": "pnpm -C infra/pulumi run --if-present up",
+    "infra:preview": "pnpm -C infra/pulumi run --if-present preview"
+  },
+  "devDependencies": {
+    "@changesets/cli": "^2.29.8",
+    "@typescript-eslint/eslint-plugin": "^8.54.0",
+    "@typescript-eslint/parser": "^8.54.0",
+    "eslint": "^9.39.2",
+    "eslint-config-prettier": "^10.1.8",
+    "eslint-plugin-react": "^7.37.5",
+    "eslint-plugin-react-hooks": "^7.0.1",
+    "prettier": "^3.8.1",
+    "typescript": "^5.9.3"
+  }
+}

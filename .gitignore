@@ -1,0 +1,14 @@
+.ai/tmp/
+**/.env*
+**/*-key.json
+**/*serviceAccount*.json
+**/firebase-debug.log
+**/node_modules
+
+# Optional build outputs
+**/dist
+**/out
+**/build
+
+# OS
+.DS_Store
