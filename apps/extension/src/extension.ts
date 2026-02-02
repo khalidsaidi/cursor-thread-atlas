@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import * as vscode from 'vscode';
 import {
   HOOK_EVENTS,
@@ -245,6 +246,37 @@ async function deleteStorageContents(storageUri: vscode.Uri): Promise<void> {
       // ignore missing files
     }
   }
+}
+
+async function runHookRunner(
+  runnerCommand: string,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(runnerCommand, {
+      shell: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    proc.stdin.write(JSON.stringify(payload));
+    proc.stdin.end();
+    let stderr = '';
+    proc.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+    proc.on('error', (err) => {
+      reject(err);
+    });
+    proc.on('close', (code) => {
+      if (code && code !== 0) {
+        reject(new Error(`Hook runner exited with ${code}: ${stderr.trim()}`));
+        return;
+      }
+      if (stderr.trim().length > 0) {
+        console.warn('Hook runner stderr:', stderr);
+      }
+      resolve();
+    });
+  });
 }
 
 function buildLearnedScorer(model: GpModel) {
@@ -1802,6 +1834,48 @@ export async function activate(context: vscode.ExtensionContext) {
     },
   );
 
+  const forceHookTestCommand = vscode.commands.registerCommand(
+    'threadAtlas.forceHookTest',
+    async () => {
+      const workspaceRoot =
+        vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '/tmp';
+      const conversationId = `force-${Date.now()}`;
+      const basePayload = {
+        conversation_id: conversationId,
+        workspace_roots: [workspaceRoot],
+        cursor_version: context.extension.packageJSON?.version ?? 'unknown',
+      };
+      try {
+        await runHookRunner(runnerCommand, {
+          ...basePayload,
+          hook_event_name: 'beforeSubmitPrompt',
+          prompt: 'Force hook test: verify ingestion pipeline.',
+        });
+        await runHookRunner(runnerCommand, {
+          ...basePayload,
+          hook_event_name: 'afterAgentResponse',
+          text: 'Force hook test response: should appear in audit log.',
+        });
+        await runHookRunner(runnerCommand, {
+          ...basePayload,
+          hook_event_name: 'stop',
+          status: 'completed',
+          loop_count: 1,
+        });
+        await refreshState();
+        vscode.window.showInformationMessage(
+          `Thread Atlas: Force hook test wrote events for ${conversationId}.`,
+        );
+      } catch (error) {
+        vscode.window.showErrorMessage(
+          `Thread Atlas: Force hook test failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    },
+  );
+
   const runSelfCheck = async () => {
     const lines: string[] = [];
     const runnerTarget = path.join(
@@ -2288,6 +2362,7 @@ export async function activate(context: vscode.ExtensionContext) {
     toggleModelLockCommand,
     resetLearnedModelCommand,
     diagnosticReportCommand,
+    forceHookTestCommand,
     verifySetupCommand,
     selfCheckCommand,
     openThreadDetailsCommand,

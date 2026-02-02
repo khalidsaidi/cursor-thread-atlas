@@ -49,6 +49,7 @@
     "onCommand:threadAtlas.discardCandidateModel",
     "onCommand:threadAtlas.selfCheck",
     "onCommand:threadAtlas.diagnosticReport",
+    "onCommand:threadAtlas.forceHookTest",
     "onCommand:threadAtlas.cleanUninstall"
   ],
   "main": "./dist/extension.js",
@@ -198,6 +199,10 @@
       {
         "command": "threadAtlas.diagnosticReport",
         "title": "Thread Atlas: Diagnostic Report"
+      },
+      {
+        "command": "threadAtlas.forceHookTest",
+        "title": "Thread Atlas: Force Hook Test (Simulate Hooks)"
       },
       {
         "command": "threadAtlas.cleanUninstall",

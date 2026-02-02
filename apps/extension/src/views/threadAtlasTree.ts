@@ -330,6 +330,14 @@ export class ThreadAtlasTreeProvider
             command: 'threadAtlas.selfCheck',
           },
         }),
+        new AtlasNode('Force Hook Test', 'setup', {
+          description: 'Injects synthetic hook events',
+          icon: new vscode.ThemeIcon('beaker'),
+          command: {
+            title: 'Force Hook Test',
+            command: 'threadAtlas.forceHookTest',
+          },
+        }),
         new AtlasNode('Command Palette: Thread Atlas', 'setup', {
           description: 'View all Thread Atlas commands',
           icon: new vscode.ThemeIcon('search'),

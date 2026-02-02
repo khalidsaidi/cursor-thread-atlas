@@ -29,3 +29,4 @@
 - 2026-02-02: Added clean uninstall command to remove hooks and local data.
 - 2026-02-02: Show setup panel until first session is captured even if setup is marked ready.
 - 2026-02-02: Install hooks to all OS-relevant global paths and include workspace targets in diagnostics.
+- 2026-02-02: Added force hook test command and CLI script for headless ingestion validation.

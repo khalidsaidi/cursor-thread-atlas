@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
-  "status": "hooks-paths",
-  "notes": "Install hooks to all OS-relevant global paths; setup panel remains visible until first session captured; clean uninstall removes hooks + data.",
+  "status": "force-hook-test",
+  "notes": "Added force hook test command + CLI script to validate ingestion without Cursor hook triggers.",
   "updatedAt": "2026-02-02"
 }
