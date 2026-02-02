@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
-  "phase": "Phase 5",
-  "status": "debug-hooks",
-  "notes": "Add debug hooks install command to validate Windows hook firing.",
+  "phase": "Phase 2/3",
+  "status": "onboarding-ux-hardening",
+  "notes": "Harden setup UX: ASCII status bar indicator, simplified Setup panel, last-event watcher (live capture), safer hooks config I/O + redundant install cleanup, improved headless verification script.",
   "updatedAt": "2026-02-02"
 }

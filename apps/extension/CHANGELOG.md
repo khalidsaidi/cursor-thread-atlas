@@ -6,4 +6,12 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
-- Initial release
+## [0.0.17] - 2026-02-02
+
+### Fixed
+- Status indicator: use plain ASCII in the status bar (Cursor may strip codicons/non-ASCII).
+- Setup: show last-event age and refresh quickly when events arrive.
+- Hooks config I/O: use Node fs for more reliable reads/writes across WSL setups.
+
+### Changed
+- Safer cleanup of redundant Thread Atlas hook installs (keep only the active hooks.json).

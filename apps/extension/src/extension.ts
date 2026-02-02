@@ -1,4 +1,4 @@
-import { promises as fs } from 'node:fs';
+import { promises as fs, watch as fsWatch, type FSWatcher } from 'node:fs';
 import * as os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -10,6 +10,7 @@ import {
   installHooks,
   uninstallHooks,
   resolveHooksTargets,
+  pruneHookChains,
 } from './hooks/installer';
 import type { Session, Thread } from './state/types';
 import type { NormalizedHookEvent } from './state/hookTypes';
@@ -43,7 +44,11 @@ async function ensureStorageFolders(context: vscode.ExtensionContext) {
   );
 }
 
-async function copyRunnerToGlobalStorage(context: vscode.ExtensionContext) {
+async function copyRunnerToGlobalStorage(
+  context: vscode.ExtensionContext,
+  nodePath: string,
+  dataDir: string,
+): Promise<{ runnerPath: string; wrapperPath: string }> {
   const source = vscode.Uri.joinPath(
     context.extensionUri,
     'out',
@@ -56,12 +61,37 @@ async function copyRunnerToGlobalStorage(context: vscode.ExtensionContext) {
     'thread-atlas-hook.mjs',
   );
   await vscode.workspace.fs.copy(source, destination, { overwrite: true });
-  return destination.fsPath;
+  const wrapperPath = path.join(
+    context.globalStorageUri.fsPath,
+    'bin',
+    'thread-atlas-hook.sh',
+  );
+  const wrapperContent = `#!/usr/bin/env bash
+set -e
+LOG="${dataDir}/hook-exec.log"
+echo "$(date -Is) hook exec: $0" >> "$LOG"
+"${nodePath}" "${destination.fsPath}" --data-dir "${dataDir}"
+`;
+  await fs.writeFile(wrapperPath, wrapperContent, 'utf8');
+  try {
+    await fs.chmod(wrapperPath, 0o755);
+  } catch {
+    // ignore chmod failures
+  }
+  return { runnerPath: destination.fsPath, wrapperPath };
 }
 
-function buildRunnerCommand(nodePath: string, runnerPath: string, dataDir: string) {
+function buildRunnerCommand(
+  nodePath: string,
+  runnerPath: string,
+  dataDir: string,
+  wrapperPath?: string,
+) {
   if (process.platform === 'win32') {
     return `cmd /c "${nodePath}" "${runnerPath}" --data-dir "${dataDir}"`;
+  }
+  if (wrapperPath) {
+    return `"${wrapperPath}"`;
   }
   return `"${nodePath}" "${runnerPath}" --data-dir "${dataDir}"`;
 }
@@ -70,8 +100,145 @@ function buildWslRunnerCommand(
   linuxNodePath: string,
   linuxRunnerPath: string,
   dataDir: string,
+  wrapperPath?: string,
 ) {
-  return `cmd /c "echo ThreadAtlasHook>> %TEMP%\\\\thread-atlas-hook.log & wsl.exe -e \"${linuxNodePath}\" \"${linuxRunnerPath}\" --data-dir \"${dataDir}\""`;
+  const runner = wrapperPath
+    ? `bash ${wrapperPath}`
+    : `\"${linuxNodePath}\" \"${linuxRunnerPath}\" --data-dir \"${dataDir}\"`;
+  return `cmd /c "echo ThreadAtlasHook>> %TEMP%\\\\thread-atlas-hook.log & wsl.exe -e ${runner}"`;
+}
+
+async function purgeOldExtensionVersions(
+  context: vscode.ExtensionContext,
+  setupRecord: SetupRecord,
+): Promise<void> {
+  const autoPurgeEnabled = vscode.workspace
+    .getConfiguration('threadAtlas')
+    .get<boolean>('install.autoPurgeOldVersions', true);
+  if (!autoPurgeEnabled) {
+    return;
+  }
+  const extensionPath = context.extension.extensionPath;
+  const parentDir = path.dirname(extensionPath);
+  const currentDir = path.basename(extensionPath);
+  const prefix = `${context.extension.id}-`;
+  const purged: string[] = [];
+  const errors: string[] = [];
+  try {
+    const entries = await fs.readdir(parentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) {
+        continue;
+      }
+      if (!entry.name.startsWith(prefix)) {
+        continue;
+      }
+      if (entry.name === currentDir) {
+        continue;
+      }
+      const targetPath = path.join(parentDir, entry.name);
+      try {
+        await fs.rm(targetPath, { recursive: true, force: true });
+        purged.push(entry.name);
+      } catch (error) {
+        errors.push(
+          `${entry.name}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+  } catch (error) {
+    errors.push(
+      `scan: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  if (purged.length || errors.length) {
+    setupRecord.lastPurgeAt = new Date().toISOString();
+    setupRecord.purgedExtensions = purged;
+    setupRecord.purgeErrors = errors.length ? errors : undefined;
+    await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
+  }
+}
+
+async function autoUpgradeHooksIfNeeded(options: {
+  targets: string[];
+  dataDir: string;
+  runnerCommand: string;
+  wslRunnerCommand: string;
+  legacyRunnerCommand: string;
+  legacyWslRunnerCommand: string;
+  legacyWrapperCommand?: string;
+  setupRecord: SetupRecord;
+  hooksServicePaths: string[];
+  isWsl: boolean;
+  forceWindowsService?: boolean;
+}): Promise<void> {
+  const {
+    targets,
+    dataDir,
+    runnerCommand,
+    wslRunnerCommand,
+    legacyRunnerCommand,
+    legacyWslRunnerCommand,
+    legacyWrapperCommand,
+    setupRecord,
+    hooksServicePaths,
+    isWsl,
+    forceWindowsService,
+  } = options;
+  const allTargets = Array.from(new Set([...targets, ...hooksServicePaths]));
+  const upgraded: string[] = [];
+  for (const target of allTargets) {
+    const { hooksRoot, error } = await readHooksConfig(target);
+    if (error === 'invalid_json') {
+      continue;
+    }
+    const isWindowsTarget = isWsl && target.includes('/AppData/Roaming/Cursor/User/');
+    const useWindowsCommand = Boolean(forceWindowsService) || isWindowsTarget;
+    const expectedCommand = useWindowsCommand ? wslRunnerCommand : runnerCommand;
+    const legacyCommand = useWindowsCommand
+      ? legacyWslRunnerCommand
+      : legacyRunnerCommand;
+    const legacyAliases = [legacyCommand];
+    if (useWindowsCommand && runnerCommand !== expectedCommand) {
+      legacyAliases.push(runnerCommand);
+    }
+    if (legacyWrapperCommand) {
+      legacyAliases.push(legacyWrapperCommand);
+    }
+    const hasExpected = HOOK_EVENTS.every((eventName) =>
+      extractCommands(hooksRoot[eventName]).includes(expectedCommand),
+    );
+    if (hasExpected) {
+      continue;
+    }
+    const hasLegacy = HOOK_EVENTS.some((eventName) => {
+      const commands = extractCommands(hooksRoot[eventName]);
+      return legacyAliases.some((cmd) => commands.includes(cmd));
+    });
+    if (!hasLegacy) {
+      continue;
+    }
+    try {
+      await installHooks({
+        hooksPath: target,
+        dataDir,
+        runnerCommand: expectedCommand,
+        ignoreCommands: legacyAliases,
+      });
+      upgraded.push(target);
+    } catch {
+      // ignore upgrade errors here; user can reinstall manually
+    }
+  }
+  if (upgraded.length > 0) {
+    setupRecord.restartRequired = true;
+    setupRecord.lastInstallAt = new Date().toISOString();
+    setupRecord.hookPaths = Array.from(
+      new Set([...(setupRecord.hookPaths ?? []), ...upgraded]),
+    );
+    await writeSetupRecord(dataDir, setupRecord);
+  }
 }
 
 type BaselineConfig = {
@@ -91,6 +258,9 @@ type SetupRecord = {
   installActivationId?: string;
   hookPaths?: string[];
   lastError?: string;
+  lastPurgeAt?: string;
+  purgedExtensions?: string[];
+  purgeErrors?: string[];
 };
 
 function getWorkspaceHooksPaths(): string[] {
@@ -209,6 +379,15 @@ async function readSetupRecord(dataDir: string): Promise<SetupRecord> {
         ? parsed.hookPaths.filter((item): item is string => typeof item === 'string')
         : undefined,
       lastError: parsed.lastError,
+      lastPurgeAt: parsed.lastPurgeAt,
+      purgedExtensions: Array.isArray(parsed.purgedExtensions)
+        ? parsed.purgedExtensions.filter(
+            (item): item is string => typeof item === 'string',
+          )
+        : undefined,
+      purgeErrors: Array.isArray(parsed.purgeErrors)
+        ? parsed.purgeErrors.filter((item): item is string => typeof item === 'string')
+        : undefined,
     };
   } catch {
     return { version: 1 };
@@ -286,6 +465,231 @@ function winToWslPath(winPath: string): string | null {
   const drive = match[1].toLowerCase();
   const rest = match[2].replace(/\\\\/g, '/');
   return `/mnt/${drive}/${rest}`;
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    await fs.stat(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readFileTail(filePath: string, maxBytes = 16_384): Promise<string> {
+  try {
+    const handle = await fs.open(filePath, 'r');
+    const stat = await handle.stat();
+    const length = Math.min(maxBytes, stat.size);
+    const start = Math.max(0, stat.size - length);
+    const buffer = Buffer.alloc(length);
+    await handle.read(buffer, 0, length, start);
+    await handle.close();
+    return buffer.toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+function deriveCursorLogsRootFromHooksPath(hooksPath: string): string | null {
+  const normalized = hooksPath.replace(/\\/g, '/');
+  const marker = '/Cursor/User/hooks.json';
+  if (!normalized.endsWith(marker)) {
+    return null;
+  }
+  const cursorRoot = path.resolve(hooksPath, '..', '..');
+  return path.join(cursorRoot, 'logs');
+}
+
+async function getHooksLogRoots(extraHooksTargets: string[]): Promise<string[]> {
+  const roots: string[] = [];
+  const home = os.homedir();
+  roots.push(path.join(home, '.cursor-server', 'data', 'User', 'logs'));
+  roots.push(path.join(home, '.config', 'Cursor', 'logs'));
+  roots.push(path.join(home, '.cursor', 'logs'));
+  for (const target of extraHooksTargets) {
+    const derived = deriveCursorLogsRootFromHooksPath(target);
+    if (derived) {
+      roots.push(derived);
+    }
+  }
+  if (process.platform === 'linux') {
+    const isWslEnv =
+      Boolean(process.env.WSL_DISTRO_NAME) ||
+      os.release().toLowerCase().includes('microsoft');
+    if (isWslEnv) {
+      try {
+        const usersDir = '/mnt/c/Users';
+        const entries = await fs.readdir(usersDir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isDirectory()) {
+            continue;
+          }
+          roots.push(
+            path.join(
+              usersDir,
+              entry.name,
+              'AppData',
+              'Roaming',
+              'Cursor',
+              'logs',
+            ),
+          );
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return Array.from(new Set(roots));
+}
+
+async function findLatestHooksLogPath(
+  roots: string[],
+): Promise<string | null> {
+  let latestPath: string | null = null;
+  let latestMtime = 0;
+  for (const root of roots) {
+    try {
+      const dates = await fs.readdir(root, { withFileTypes: true });
+      for (const dateDir of dates) {
+        if (!dateDir.isDirectory()) {
+          continue;
+        }
+        const datePath = path.join(root, dateDir.name);
+        const outputs = await fs.readdir(datePath, { withFileTypes: true });
+        for (const outputDir of outputs) {
+          if (!outputDir.isDirectory()) {
+            continue;
+          }
+          if (outputDir.name.startsWith('output_')) {
+            const candidate = path.join(
+              datePath,
+              outputDir.name,
+              'cursor.hooks.log',
+            );
+            if (!(await fileExists(candidate))) {
+              continue;
+            }
+            const stat = await fs.stat(candidate);
+            if (stat.mtimeMs > latestMtime) {
+              latestMtime = stat.mtimeMs;
+              latestPath = candidate;
+            }
+            continue;
+          }
+          if (outputDir.name.startsWith('window')) {
+            const windowPath = path.join(datePath, outputDir.name);
+            const windowOutputs = await fs.readdir(windowPath, {
+              withFileTypes: true,
+            });
+            for (const windowOutput of windowOutputs) {
+              if (!windowOutput.isDirectory()) {
+                continue;
+              }
+              if (!windowOutput.name.startsWith('output_')) {
+                continue;
+              }
+              const candidate = path.join(
+                windowPath,
+                windowOutput.name,
+                'cursor.hooks.log',
+              );
+              if (!(await fileExists(candidate))) {
+                continue;
+              }
+              const stat = await fs.stat(candidate);
+              if (stat.mtimeMs > latestMtime) {
+                latestMtime = stat.mtimeMs;
+                latestPath = candidate;
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      continue;
+    }
+  }
+  return latestPath;
+}
+
+function detectHooksGateDisabled(logTail: string): string | null {
+  const lower = logTail.toLowerCase();
+  if (lower.includes('hooks disabled')) {
+    return 'Hooks disabled';
+  }
+  if (lower.includes('thirdpartyextensibilityenabled')) {
+    return 'Hooks feature gate disabled';
+  }
+  if (lower.includes('experiment flag not enabled')) {
+    return 'Hooks experiment flag disabled';
+  }
+  return null;
+}
+
+function isWindowsHooksService(hooksLogPath: string | null): boolean {
+  if (!hooksLogPath) {
+    return false;
+  }
+  return hooksLogPath.startsWith('/mnt/c/Users/');
+}
+
+function parseHooksLogUserConfigPath(logTail: string): string | null {
+  const match =
+    /(?:^|\r?\n)\s*\[[^\]]+\]\s*User config path:\s*([^\r\n]+)/i.exec(
+      logTail,
+    );
+  if (!match) {
+    return null;
+  }
+  const raw = match[1].trim();
+  if (!raw) {
+    return null;
+  }
+  const normalized = raw.replace(/\\/g, '/');
+  if (/^[A-Za-z]:\//.test(normalized)) {
+    return winToWslPath(normalized) ?? null;
+  }
+  if (normalized.startsWith('/')) {
+    return normalized;
+  }
+  if (normalized.startsWith('home/')) {
+    return `/${normalized}`;
+  }
+  return normalized;
+}
+
+function parseHooksLogProjectConfigPaths(logTail: string): string[] {
+  const matches =
+    logTail.match(
+      /(?:^|\r?\n)\s*\[[^\]]+\]\s*Project config path:\s*([^\r\n]+)/gi,
+    ) ?? [];
+  const paths: string[] = [];
+  for (const entry of matches) {
+    const match = /Project config path:\s*([^\r\n]+)/i.exec(entry);
+    if (!match) {
+      continue;
+    }
+    const raw = match[1].trim();
+    if (!raw) {
+      continue;
+    }
+    const normalized = raw.replace(/\\/g, '/');
+    let resolved = normalized;
+    if (/^[A-Za-z]:\//.test(normalized)) {
+      resolved = winToWslPath(normalized) ?? normalized;
+    } else if (normalized.startsWith('home/')) {
+      resolved = `/${normalized}`;
+    }
+    if (!resolved.endsWith('hooks.json')) {
+      continue;
+    }
+    if (!paths.includes(resolved)) {
+      paths.push(resolved);
+    }
+  }
+  return paths;
 }
 
 function extractWindowsPath(output: string): string | null {
@@ -457,8 +861,7 @@ type HooksConfigResult = {
 
 async function readHooksConfig(hooksPath: string): Promise<HooksConfigResult> {
   try {
-    const rawBytes = await vscode.workspace.fs.readFile(vscode.Uri.file(hooksPath));
-    const raw = Buffer.from(rawBytes).toString('utf8');
+    const raw = await fs.readFile(hooksPath, 'utf8');
     try {
       const parsed = JSON.parse(raw) as Record<string, unknown>;
       const hooksRoot =
@@ -475,14 +878,20 @@ async function readHooksConfig(hooksPath: string): Promise<HooksConfigResult> {
       };
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'FileNotFound') {
-      return { parsed: {}, hooksRoot: {}, raw: '' };
-    }
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       return { parsed: {}, hooksRoot: {}, raw: '' };
     }
     throw error;
   }
+}
+
+async function writeHooksConfigFile(
+  hooksPath: string,
+  parsed: Record<string, unknown>,
+): Promise<void> {
+  const content = JSON.stringify(parsed, null, 2);
+  await fs.mkdir(path.dirname(hooksPath), { recursive: true });
+  await fs.writeFile(hooksPath, content, 'utf8');
 }
 
 async function readFileIfExists(filePath: string): Promise<string | null> {
@@ -492,6 +901,19 @@ async function readFileIfExists(filePath: string): Promise<string | null> {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       return null;
     }
+    return null;
+  }
+}
+
+async function readLastEventRecord(
+  dataDir: string,
+): Promise<{ ts?: string } | null> {
+  const filePath = path.join(dataDir, 'state', 'last-event.json');
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as { ts?: string };
+    return parsed;
+  } catch {
     return null;
   }
 }
@@ -552,7 +974,7 @@ async function writeRedactionConfig(
 
 async function readBuildInfo(
   context: vscode.ExtensionContext,
-): Promise<{ version?: string; commit?: string; builtAt?: string }> {
+): Promise<{ version?: string; commit?: string; builtAt?: string; buildId?: string }> {
   const buildInfoPath = path.join(context.extensionPath, 'build-info.json');
   try {
     const raw = await fs.readFile(buildInfoPath, 'utf8');
@@ -561,6 +983,7 @@ async function readBuildInfo(
       version: typeof parsed.version === 'string' ? parsed.version : undefined,
       commit: typeof parsed.commit === 'string' ? parsed.commit : undefined,
       builtAt: typeof parsed.builtAt === 'string' ? parsed.builtAt : undefined,
+      buildId: typeof parsed.buildId === 'string' ? parsed.buildId : undefined,
     };
   } catch {
     return {};
@@ -841,6 +1264,66 @@ function extractCommands(value: unknown): string[] {
   return [];
 }
 
+function isThreadAtlasCommand(command: string | undefined): boolean {
+  if (!command) {
+    return false;
+  }
+  const lower = command.toLowerCase();
+  return lower.includes('thread-atlas-hook') || lower.includes('threadatlashook');
+}
+
+async function cleanupRedundantThreadAtlasInstalls(options: {
+  activeHooksPath: string;
+  candidateHooksPaths: string[];
+}): Promise<string[]> {
+  const cleaned: string[] = [];
+  for (const hooksPath of options.candidateHooksPaths) {
+    if (hooksPath === options.activeHooksPath) {
+      continue;
+    }
+
+    let config: HooksConfigResult;
+    try {
+      config = await readHooksConfig(hooksPath);
+    } catch {
+      continue;
+    }
+    if (!config.raw || config.error === 'invalid_json') {
+      continue;
+    }
+
+    const hooksRoot =
+      config.parsed && typeof config.parsed.hooks === 'object' && config.parsed.hooks
+        ? (config.parsed.hooks as Record<string, unknown>)
+        : config.parsed;
+
+    // Only clean up if this file looks like it was installed solely for Thread Atlas.
+    const matchesAll = HOOK_EVENTS.every((eventName) => {
+      const value = hooksRoot[eventName];
+      if (value === undefined) {
+        return false;
+      }
+      const commands = extractCommands(value);
+      return commands.length === 1 && isThreadAtlasCommand(commands[0]);
+    });
+    if (!matchesAll) {
+      continue;
+    }
+
+    for (const eventName of HOOK_EVENTS) {
+      delete hooksRoot[eventName];
+    }
+
+    try {
+      await writeHooksConfigFile(hooksPath, config.parsed);
+      cleaned.push(hooksPath);
+    } catch {
+      // ignore write failures
+    }
+  }
+  return cleaned;
+}
+
 async function areHooksInstalled(hooksPath: string, runnerCommand: string) {
   const { hooksRoot } = await readHooksConfig(hooksPath);
   return HOOK_EVENTS.every((eventName) =>
@@ -1067,6 +1550,7 @@ export async function activate(context: vscode.ExtensionContext) {
 
   const activationId = randomUUID();
   const setupRecord = await readSetupRecord(context.globalStorageUri.fsPath);
+  await purgeOldExtensionVersions(context, setupRecord);
   if (
     setupRecord.restartRequired &&
     setupRecord.installActivationId &&
@@ -1091,8 +1575,15 @@ export async function activate(context: vscode.ExtensionContext) {
   await stateManager.refreshFromEvents();
 
   let runnerPath = '';
+  let runnerWrapperPath = '';
   try {
-    runnerPath = await copyRunnerToGlobalStorage(context);
+    const runnerInfo = await copyRunnerToGlobalStorage(
+      context,
+      process.execPath,
+      context.globalStorageUri.fsPath,
+    );
+    runnerPath = runnerInfo.runnerPath;
+    runnerWrapperPath = runnerInfo.wrapperPath;
   } catch (error) {
     vscode.window.showErrorMessage(
       `Thread Atlas: Failed to copy hook runner. ${
@@ -1102,6 +1593,15 @@ export async function activate(context: vscode.ExtensionContext) {
   }
 
   const runnerCommand = buildRunnerCommand(
+    process.execPath,
+    runnerPath,
+    context.globalStorageUri.fsPath,
+    runnerWrapperPath,
+  );
+  const legacyWrapperCommand = runnerWrapperPath
+    ? `"${runnerWrapperPath}"`
+    : undefined;
+  const legacyRunnerCommand = buildRunnerCommand(
     process.execPath,
     runnerPath,
     context.globalStorageUri.fsPath,
@@ -1115,6 +1615,14 @@ export async function activate(context: vscode.ExtensionContext) {
         process.execPath,
         runnerPath,
         context.globalStorageUri.fsPath,
+        runnerWrapperPath,
+      )
+    : runnerCommand;
+  const legacyWslRunnerCommand = isWslRemote
+    ? buildWslRunnerCommand(
+        process.execPath,
+        runnerPath,
+        context.globalStorageUri.fsPath,
       )
     : runnerCommand;
   let hooksTargets = await resolveHooksTargets();
@@ -1124,6 +1632,65 @@ export async function activate(context: vscode.ExtensionContext) {
     extraHooksTargets = await getWindowsHooksTargetsFromWsl();
   } catch {
     extraHooksTargets = [];
+  }
+  let hooksLogRoots: string[] = [];
+  let hooksLogPath: string | null = null;
+  let hooksLogTail = '';
+  let windowsHookService = false;
+  let hooksServiceUserPath: string | null = null;
+  let hooksServiceProjectPaths: string[] = [];
+  const refreshHooksServiceInfo = async () => {
+    hooksLogRoots = await getHooksLogRoots(extraHooksTargets);
+    hooksLogPath = await findLatestHooksLogPath(hooksLogRoots);
+    hooksLogTail = hooksLogPath ? await readFileTail(hooksLogPath, 256_000) : '';
+    windowsHookService = isWindowsHooksService(hooksLogPath);
+    hooksServiceUserPath = hooksLogTail
+      ? parseHooksLogUserConfigPath(hooksLogTail)
+      : null;
+    hooksServiceProjectPaths = hooksLogTail
+      ? parseHooksLogProjectConfigPaths(hooksLogTail)
+      : [];
+    if (hooksServiceUserPath && hooksServiceUserPath.endsWith('hooks.json')) {
+      hooksPath = hooksServiceUserPath;
+    } else {
+      hooksPath = hooksTargets.primary;
+    }
+  };
+  await refreshHooksServiceInfo();
+  await autoUpgradeHooksIfNeeded({
+    targets: Array.from(new Set([...hooksTargets.targets, ...extraHooksTargets])),
+    dataDir: context.globalStorageUri.fsPath,
+    runnerCommand,
+    wslRunnerCommand,
+    legacyRunnerCommand,
+    legacyWslRunnerCommand,
+    legacyWrapperCommand,
+    setupRecord,
+    hooksServicePaths: [
+      ...(hooksServiceUserPath ? [hooksServiceUserPath] : []),
+      ...hooksServiceProjectPaths,
+    ],
+    isWsl: isWslRemote,
+    forceWindowsService: windowsHookService,
+  });
+  await pruneHookChains(context.globalStorageUri.fsPath, [
+    legacyRunnerCommand,
+    legacyWslRunnerCommand,
+    legacyWrapperCommand ?? '',
+  ].filter(Boolean));
+
+  // Safety: avoid leaving Thread Atlas installed into multiple hooks.json locations.
+  // We only clean up locations that appear to contain *only* Thread Atlas commands.
+  try {
+    const activeHooksPath = hooksServiceUserPath ?? hooksTargets.primary;
+    await cleanupRedundantThreadAtlasInstalls({
+      activeHooksPath,
+      candidateHooksPaths: Array.from(
+        new Set([...hooksTargets.targets, ...extraHooksTargets]),
+      ),
+    });
+  } catch {
+    // ignore cleanup failures
   }
 
   const outputChannel = vscode.window.createOutputChannel('Thread Atlas Audit');
@@ -1140,8 +1707,34 @@ export async function activate(context: vscode.ExtensionContext) {
     vscode.StatusBarAlignment.Left,
     100,
   );
-  statusBarItem.tooltip = 'Thread Atlas Hook Status';
   statusBarItem.show();
+
+  function formatAge(seconds: number): string {
+    if (!Number.isFinite(seconds) || seconds < 0) {
+      return 'n/a';
+    }
+    if (seconds < 60) {
+      return `${Math.round(seconds)}s`;
+    }
+    const minutes = seconds / 60;
+    if (minutes < 60) {
+      return `${Math.round(minutes)}m`;
+    }
+    const hours = minutes / 60;
+    return `${Math.round(hours)}h`;
+  }
+
+  function getLatestEventTimestamp(): string | null {
+    const sessions = stateManager.getSessions();
+    if (sessions.length > 0) {
+      const latest = sessions
+        .map((session) => session.lastEventAt)
+        .sort()
+        .pop();
+      return latest ?? null;
+    }
+    return null;
+  }
 
   async function computeSetupInfo(): Promise<SetupInfo> {
     const runnerExists = await fs
@@ -1154,106 +1747,197 @@ export async function activate(context: vscode.ExtensionContext) {
         message: 'Runner missing in global storage',
       };
     }
-    if (setupRecord.lastError) {
+    const lastError = setupRecord.lastError;
+    await refreshHooksServiceInfo();
+
+    // Determine the active hooks.json path Cursor is actually using (prefer Hooks Service info).
+    const activeHooksPath = hooksServiceUserPath ?? hooksTargets.primary;
+    const activeConfig = await readHooksConfig(activeHooksPath);
+    if (activeConfig.error === 'invalid_json') {
       return {
         state: 'ERROR',
-        message: setupRecord.lastError,
+        message: `hooks.json invalid at ${activeHooksPath}`,
       };
     }
 
-    const workspaceTargets = getWorkspaceHooksPaths();
-    const allTargets = Array.from(
-      new Set([...hooksTargets.targets, ...extraHooksTargets, ...workspaceTargets]),
-    );
-    const hookConfigs = await Promise.all(
-      allTargets.map(async (target) => ({
-        target,
-        config: await readHooksConfig(target),
-      })),
-    );
-    const invalidConfig = hookConfigs.find(
-      ({ config }) => config.error === 'invalid_json',
-    );
-    if (invalidConfig) {
-      return {
-        state: 'ERROR',
-        message: `hooks.json invalid at ${invalidConfig.target}`,
-      };
-    }
-
-    const anyInstalled = hookConfigs.some(({ config, target }) => {
-      if (!config.raw) {
-        return false;
-      }
-      const hooksRoot = config.hooksRoot as Record<string, unknown>;
-      const expectedCommand = extraHooksTargets.includes(target)
-        ? wslRunnerCommand
-        : runnerCommand;
-      return HOOK_EVENTS.every((eventName) =>
-        extractCommands(hooksRoot[eventName]).includes(expectedCommand),
+    const isWindowsHooksPath =
+      activeHooksPath.includes('/AppData/Roaming/Cursor/User/') ||
+      activeHooksPath.includes('/mnt/c/Users/');
+    const expectedCommand =
+      windowsHookService || isWindowsHooksPath ? wslRunnerCommand : runnerCommand;
+    const installed =
+      Boolean(activeConfig.raw) &&
+      HOOK_EVENTS.every((eventName) =>
+        extractCommands(activeConfig.hooksRoot[eventName]).includes(expectedCommand),
       );
-    });
+    if (!installed) {
+      return { state: 'NOT_ENABLED', message: 'Setup required' };
+    }
 
-    if (extraHooksTargets.length > 0) {
-      const windowsInstalled = hookConfigs.some(({ config, target }) => {
-        if (!extraHooksTargets.includes(target) || !config.raw) {
-          return false;
+    const sessionLast = getLatestEventTimestamp();
+    const lastEventRecord = await readLastEventRecord(
+      context.globalStorageUri.fsPath,
+    );
+    let lastEventAt = sessionLast;
+    if (lastEventRecord?.ts) {
+      if (!lastEventAt) {
+        lastEventAt = lastEventRecord.ts;
+      } else {
+        const sessionMs = Date.parse(lastEventAt);
+        const recordMs = Date.parse(lastEventRecord.ts);
+        if (Number.isFinite(recordMs) && recordMs > sessionMs) {
+          lastEventAt = lastEventRecord.ts;
         }
-        const hooksRoot = config.hooksRoot as Record<string, unknown>;
-        return HOOK_EVENTS.every((eventName) =>
-          extractCommands(hooksRoot[eventName]).includes(wslRunnerCommand),
-        );
-      });
-      if (!windowsInstalled) {
-        return { state: 'NOT_ENABLED', message: 'Windows hooks not installed yet' };
+      }
+    }
+    if (!lastEventAt) {
+      const events = await readAllEvents(context.globalStorageUri.fsPath);
+      lastEventAt = events
+        .map((event) => event.ts)
+        .filter((ts): ts is string => Boolean(ts))
+        .sort()
+        .pop() ?? null;
+    }
+    const lastEventMs = lastEventAt ? Date.parse(lastEventAt) : Number.NaN;
+    const lastEventAgeSec = Number.isFinite(lastEventMs)
+      ? (Date.now() - lastEventMs) / 1000
+      : null;
+    const liveCapture = lastEventAgeSec !== null && lastEventAgeSec <= 5;
+    if (setupRecord.restartRequired) {
+      if (lastEventAt) {
+        setupRecord.restartRequired = false;
+        await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
+      } else {
+        return {
+          state: 'NEED_RESTART',
+          message: 'Restart required to finish setup',
+          lastEventAt,
+          lastEventAgeSec,
+          liveCapture,
+        };
       }
     }
 
-    if (!anyInstalled) {
-      return { state: 'NOT_ENABLED', message: 'Hooks not configured for Thread Atlas' };
+    if (hooksLogPath) {
+      const gateMessage = detectHooksGateDisabled(hooksLogTail);
+      if (gateMessage) {
+        return {
+          state: 'ERROR',
+          message: `${gateMessage} (see Hooks log)`,
+        };
+      }
     }
 
-    if (setupRecord.restartRequired) {
-      return { state: 'NEED_RESTART', message: 'Restart required to finish setup' };
-    }
-
-    const events = await readAllEvents(context.globalStorageUri.fsPath);
-    if (events.length === 0) {
+    if (!lastEventAt) {
+      if (lastError) {
+        return { state: 'ERROR', message: lastError };
+      }
       return {
         state: 'WAITING_FOR_FIRST_EVENT',
         message: 'Waiting for first session',
+        lastEventAt,
+        lastEventAgeSec,
+        liveCapture,
       };
     }
 
-    return { state: 'READY', message: 'Ready' };
+    if (lastError) {
+      setupRecord.lastError = undefined;
+      await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
+    }
+
+    const readyAge =
+      typeof lastEventAgeSec === 'number' ? formatAge(lastEventAgeSec) : null;
+    return {
+      state: 'READY',
+      message: liveCapture
+        ? `Live${readyAge ? ` (${readyAge} ago)` : ''}`
+        : `Ready${readyAge ? ` (${readyAge} ago)` : ''}`,
+      lastEventAt,
+      lastEventAgeSec,
+      liveCapture,
+    };
+  }
+
+  function applyStatusBarStyle(info: SetupInfo) {
+    // Cursor appears to strip codicon markup and some non-ASCII glyphs from status bar
+    // text in some builds, so we rely on plain ASCII + theme colors.
+    statusBarItem.backgroundColor = undefined;
+    statusBarItem.color = undefined;
+
+    const ageLabel =
+      typeof info.lastEventAgeSec === 'number' ? formatAge(info.lastEventAgeSec) : null;
+    const ageSuffix = ageLabel ? ` (${ageLabel} ago)` : '';
+
+    switch (info.state) {
+      case 'NOT_ENABLED': {
+        statusBarItem.text = `[TA] Setup`;
+        statusBarItem.color = new vscode.ThemeColor(
+          'statusBarItem.warningForeground',
+        );
+        statusBarItem.tooltip = 'Thread Atlas is not enabled. Click to open setup.';
+        break;
+      }
+      case 'NEED_RESTART': {
+        statusBarItem.text = `[TA] Restart`;
+        statusBarItem.color = new vscode.ThemeColor(
+          'statusBarItem.warningForeground',
+        );
+        statusBarItem.tooltip =
+          'Hooks installed. Restart Cursor once to activate hooks.';
+        break;
+      }
+      case 'WAITING_FOR_FIRST_EVENT': {
+        statusBarItem.text = `[TA] Waiting`;
+        statusBarItem.color = new vscode.ThemeColor('statusBarItem.prominentForeground');
+        statusBarItem.backgroundColor = new vscode.ThemeColor(
+          'statusBarItem.prominentBackground',
+        );
+        statusBarItem.tooltip =
+          'Hooks enabled. Send a prompt in Cursor Agent to capture the first session.';
+        break;
+      }
+      case 'ERROR': {
+        statusBarItem.text = `[TA] Error`;
+        statusBarItem.color = new vscode.ThemeColor('statusBarItem.errorForeground');
+        statusBarItem.backgroundColor = new vscode.ThemeColor(
+          'statusBarItem.errorBackground',
+        );
+        statusBarItem.tooltip = info.message
+          ? `Thread Atlas error: ${info.message}`
+          : 'Thread Atlas error. Click to open setup.';
+        break;
+      }
+      case 'READY':
+      default: {
+        if (info.liveCapture) {
+          statusBarItem.text = `[TA] LIVE${ageSuffix}`;
+          statusBarItem.color = new vscode.ThemeColor(
+            'statusBarItem.prominentForeground',
+          );
+          statusBarItem.backgroundColor = new vscode.ThemeColor(
+            'statusBarItem.prominentBackground',
+          );
+          statusBarItem.tooltip = info.lastEventAt
+            ? `Live capture${ageSuffix}.\nLast event: ${info.lastEventAt}`
+            : 'Live capture.';
+        } else {
+          statusBarItem.text = `[TA] Ready${ageSuffix}`;
+          statusBarItem.tooltip = info.lastEventAt
+            ? `Capturing${ageSuffix}.\nLast event: ${info.lastEventAt}`
+            : 'Thread Atlas is ready.';
+        }
+        break;
+      }
+    }
   }
 
   async function refreshStatus() {
     const info = await computeSetupInfo();
     treeProvider.setSetupInfo(info);
-    switch (info.state) {
-      case 'NOT_ENABLED':
-        statusBarItem.text = 'Thread Atlas: Setup required';
-        statusBarItem.command = 'threadAtlas.openThreads';
-        break;
-      case 'NEED_RESTART':
-        statusBarItem.text = 'Thread Atlas: Restart to finish setup';
-        statusBarItem.command = 'threadAtlas.restartCursor';
-        break;
-      case 'WAITING_FOR_FIRST_EVENT':
-        statusBarItem.text = 'Thread Atlas: Waiting for first session';
-        statusBarItem.command = 'threadAtlas.openThreads';
-        break;
-      case 'ERROR':
-        statusBarItem.text = 'Thread Atlas: Setup error';
-        statusBarItem.command = 'threadAtlas.openThreads';
-        break;
-      case 'READY':
-      default:
-        statusBarItem.text = '🧵 Thread Atlas: Ready';
-        statusBarItem.command = 'threadAtlas.openThreads';
-        break;
-    }
+    applyStatusBarStyle(info);
+    statusBarItem.command =
+      info.state === 'NEED_RESTART' ? 'threadAtlas.restartCursor' : 'threadAtlas.openThreads';
   }
 
   const configListener = vscode.workspace.onDidChangeConfiguration((event) => {
@@ -1276,6 +1960,27 @@ export async function activate(context: vscode.ExtensionContext) {
     await stateManager.refreshFromEvents();
     await refreshStatus();
     treeProvider.refresh();
+  }
+
+  const liveTimer = setInterval(() => {
+    refreshState().catch(() => undefined);
+  }, 5000);
+  context.subscriptions.push({ dispose: () => clearInterval(liveTimer) });
+
+  // Best-effort: refresh status quickly when the hook runner writes last-event.json.
+  // Polling stays as a fallback for environments where fs.watch is unreliable.
+  let lastEventWatcher: FSWatcher | undefined;
+  try {
+    const stateDir = path.join(context.globalStorageUri.fsPath, 'state');
+    lastEventWatcher = fsWatch(stateDir, { persistent: false }, (_event, filename) => {
+      const name = Buffer.isBuffer(filename) ? filename.toString('utf8') : filename;
+      if (name === 'last-event.json') {
+        refreshState().catch(() => undefined);
+      }
+    });
+    context.subscriptions.push({ dispose: () => lastEventWatcher?.close() });
+  } catch {
+    // ignore watcher failures
   }
 
   async function pickThread(options?: {
@@ -1360,55 +2065,55 @@ export async function activate(context: vscode.ExtensionContext) {
       try {
         hooksTargets = await resolveHooksTargets();
         hooksPath = hooksTargets.primary;
-        try {
-          extraHooksTargets = await getWindowsHooksTargetsFromWsl();
-        } catch {
-          extraHooksTargets = [];
-        }
-        const workspaceTargets = getWorkspaceHooksPaths();
-        const targets = Array.from(
-          new Set([...hooksTargets.targets, ...extraHooksTargets, ...workspaceTargets]),
-        );
-        const installedPaths: string[] = [];
-        for (const target of targets) {
-          const existingConfig = await readHooksConfig(target);
-          if (existingConfig.error === 'invalid_json') {
-            const choice = await vscode.window.showWarningMessage(
-              `Thread Atlas: hooks.json invalid at ${target}. Backup & replace?`,
-              'Backup & Replace',
-              'Skip',
-            );
-            if (choice !== 'Backup & Replace') {
-              continue;
-            }
-            await backupHooksFile(target);
+        await refreshHooksServiceInfo();
+        const activeHooksPath = hooksServiceUserPath ?? hooksTargets.primary;
+        const existingConfig = await readHooksConfig(activeHooksPath);
+        if (existingConfig.error === 'invalid_json') {
+          const choice = await vscode.window.showWarningMessage(
+            `Thread Atlas: hooks.json invalid at ${activeHooksPath}. Backup & replace?`,
+            'Backup & Replace',
+            'Cancel',
+          );
+          if (choice !== 'Backup & Replace') {
+            return;
           }
-
-          const expectedCommand = extraHooksTargets.includes(target)
-            ? wslRunnerCommand
-            : runnerCommand;
-          await installHooks({
-            hooksPath: target,
-            dataDir: context.globalStorageUri.fsPath,
-            runnerCommand: expectedCommand,
-          });
-          installedPaths.push(target);
+          await backupHooksFile(activeHooksPath);
         }
 
-        if (installedPaths.length === 0) {
-          throw new Error('No hooks.json targets were updated.');
-        }
+        const isWindowsHooksPath =
+          activeHooksPath.includes('/AppData/Roaming/Cursor/User/') ||
+          activeHooksPath.includes('/mnt/c/Users/');
+        const expectedCommand =
+          windowsHookService || isWindowsHooksPath ? wslRunnerCommand : runnerCommand;
+
+        await installHooks({
+          hooksPath: activeHooksPath,
+          dataDir: context.globalStorageUri.fsPath,
+          runnerCommand: expectedCommand,
+          ignoreCommands: [
+            legacyRunnerCommand,
+            legacyWslRunnerCommand,
+            legacyWrapperCommand ?? '',
+          ].filter(Boolean),
+        });
+
+        const cleaned = await cleanupRedundantThreadAtlasInstalls({
+          activeHooksPath,
+          candidateHooksPaths: hooksTargets.targets,
+        });
 
         setupRecord.restartRequired = true;
         setupRecord.lastInstallAt = new Date().toISOString();
         setupRecord.installActivationId = activationId;
         setupRecord.lastError = undefined;
-        setupRecord.hookPaths = installedPaths;
+        setupRecord.hookPaths = [activeHooksPath];
         await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
         await refreshStatus();
         treeProvider.refresh();
         vscode.window.showInformationMessage(
-          'Thread Atlas hooks installed. Restart Cursor to activate.',
+          cleaned.length > 0
+            ? `Thread Atlas enabled. Cleaned up old installs in ${cleaned.length} location(s). Restart Cursor to activate.`
+            : 'Thread Atlas enabled. Restart Cursor to activate.',
         );
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -1423,20 +2128,26 @@ export async function activate(context: vscode.ExtensionContext) {
     'threadAtlas.uninstallHooks',
     async () => {
       try {
-        const workspaceTargets = getWorkspaceHooksPaths();
-        const targets = setupRecord.hookPaths ?? Array.from(
-          new Set([...hooksTargets.targets, ...extraHooksTargets, ...workspaceTargets]),
-        );
-        for (const target of targets) {
-          const expectedCommand = extraHooksTargets.includes(target)
-            ? wslRunnerCommand
-            : runnerCommand;
-          await uninstallHooks({
-            hooksPath: target,
-            dataDir: context.globalStorageUri.fsPath,
-            runnerCommand: expectedCommand,
-          });
-        }
+        await refreshHooksServiceInfo();
+        hooksTargets = await resolveHooksTargets();
+        const activeHooksPath =
+          (setupRecord.hookPaths && setupRecord.hookPaths[0]) ??
+          hooksServiceUserPath ??
+          hooksTargets.primary;
+        const isWindowsHooksPath =
+          activeHooksPath.includes('/AppData/Roaming/Cursor/User/') ||
+          activeHooksPath.includes('/mnt/c/Users/');
+        const expectedCommand =
+          windowsHookService || isWindowsHooksPath ? wslRunnerCommand : runnerCommand;
+        await uninstallHooks({
+          hooksPath: activeHooksPath,
+          dataDir: context.globalStorageUri.fsPath,
+          runnerCommand: expectedCommand,
+        });
+        const cleaned = await cleanupRedundantThreadAtlasInstalls({
+          activeHooksPath,
+          candidateHooksPaths: hooksTargets.targets,
+        });
         setupRecord.restartRequired = false;
         setupRecord.installActivationId = undefined;
         setupRecord.lastError = undefined;
@@ -1444,7 +2155,11 @@ export async function activate(context: vscode.ExtensionContext) {
         await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
         await refreshStatus();
         treeProvider.refresh();
-        vscode.window.showInformationMessage('Thread Atlas hooks removed.');
+        vscode.window.showInformationMessage(
+          cleaned.length > 0
+            ? `Thread Atlas disabled. Also cleaned ${cleaned.length} redundant install(s).`
+            : 'Thread Atlas disabled.',
+        );
       } catch (error) {
         vscode.window.showErrorMessage(
           `Failed to uninstall hooks: ${
@@ -1468,9 +2183,19 @@ export async function activate(context: vscode.ExtensionContext) {
         } catch {
           extraHooksTargets = [];
         }
+        await refreshHooksServiceInfo();
         const workspaceTargets = getWorkspaceHooksPaths();
+        const serviceTargets = [
+          ...(hooksServiceUserPath ? [hooksServiceUserPath] : []),
+          ...hooksServiceProjectPaths,
+        ];
         const targets = Array.from(
-          new Set([...hooksTargets.targets, ...extraHooksTargets, ...workspaceTargets]),
+          new Set([
+            ...hooksTargets.targets,
+            ...extraHooksTargets,
+            ...workspaceTargets,
+            ...serviceTargets,
+          ]),
         );
         const installedPaths: string[] = [];
         for (const target of targets) {
@@ -1486,13 +2211,20 @@ export async function activate(context: vscode.ExtensionContext) {
             }
             await backupHooksFile(target);
           }
-          const expectedCommand = extraHooksTargets.includes(target)
+          const expectedCommand = windowsHookService
             ? debugCommandWin
-            : runnerCommand;
+            : extraHooksTargets.includes(target)
+              ? debugCommandWin
+              : runnerCommand;
           await installHooks({
             hooksPath: target,
             dataDir: context.globalStorageUri.fsPath,
             runnerCommand: expectedCommand,
+            ignoreCommands: [
+              legacyRunnerCommand,
+              legacyWslRunnerCommand,
+              legacyWrapperCommand ?? '',
+            ].filter(Boolean),
           });
           installedPaths.push(target);
         }
@@ -1533,17 +2265,26 @@ export async function activate(context: vscode.ExtensionContext) {
         return;
       }
       try {
-        const workspaceTargets = getWorkspaceHooksPaths();
-        const targets = setupRecord.hookPaths ?? Array.from(
-          new Set([...hooksTargets.targets, ...workspaceTargets]),
-        );
-        for (const target of targets) {
-          await uninstallHooks({
-            hooksPath: target,
-            dataDir: context.globalStorageUri.fsPath,
-            runnerCommand,
-          });
-        }
+        await refreshHooksServiceInfo();
+        hooksTargets = await resolveHooksTargets();
+        const activeHooksPath =
+          (setupRecord.hookPaths && setupRecord.hookPaths[0]) ??
+          hooksServiceUserPath ??
+          hooksTargets.primary;
+        const isWindowsHooksPath =
+          activeHooksPath.includes('/AppData/Roaming/Cursor/User/') ||
+          activeHooksPath.includes('/mnt/c/Users/');
+        const expectedCommand =
+          windowsHookService || isWindowsHooksPath ? wslRunnerCommand : runnerCommand;
+        await uninstallHooks({
+          hooksPath: activeHooksPath,
+          dataDir: context.globalStorageUri.fsPath,
+          runnerCommand: expectedCommand,
+        });
+        await cleanupRedundantThreadAtlasInstalls({
+          activeHooksPath,
+          candidateHooksPaths: hooksTargets.targets,
+        });
         await deleteStorageContents(context.globalStorageUri);
         setupRecord.restartRequired = false;
         setupRecord.installActivationId = undefined;
@@ -1940,10 +2681,13 @@ export async function activate(context: vscode.ExtensionContext) {
   const diagnosticReportCommand = vscode.commands.registerCommand(
     'threadAtlas.diagnosticReport',
     async () => {
+      await refreshHooksServiceInfo();
       const hooksConfig = await readHooksConfig(hooksPath);
-      const expectedCommand = extraHooksTargets.includes(hooksPath)
+      const expectedCommand = windowsHookService
         ? wslRunnerCommand
-        : runnerCommand;
+        : extraHooksTargets.includes(hooksPath)
+          ? wslRunnerCommand
+          : runnerCommand;
       const hookStatus = summarizeHookStatus(hooksConfig.hooksRoot, expectedCommand);
       const hooksLocation = getHooksLocationLabel(hooksPath);
       const hookChainsPath = path.join(
@@ -1987,8 +2731,17 @@ export async function activate(context: vscode.ExtensionContext) {
         redactionSettings,
       );
       const workspaceTargets = getWorkspaceHooksPaths();
+      const serviceTargets = [
+        ...(hooksServiceUserPath ? [hooksServiceUserPath] : []),
+        ...hooksServiceProjectPaths,
+      ];
       const hooksTargetsReport = Array.from(
-        new Set([...hooksTargets.targets, ...extraHooksTargets, ...workspaceTargets]),
+        new Set([
+          ...hooksTargets.targets,
+          ...extraHooksTargets,
+          ...workspaceTargets,
+          ...serviceTargets,
+        ]),
       )
         .map((target) => `- ${target} (${getHooksLocationLabel(target)})`)
         .join('\n');
@@ -1998,6 +2751,11 @@ export async function activate(context: vscode.ExtensionContext) {
             '/AppData/Local/Temp/thread-atlas-hook.log',
           )
         : '';
+      const hookExecLogPath = path.join(
+        context.globalStorageUri.fsPath,
+        'hook-exec.log',
+      );
+      const hookExecLogTail = await readFileTail(hookExecLogPath, 8000);
       const windowsLogExists = windowsLogPath
         ? await fs
             .stat(windowsLogPath)
@@ -2030,6 +2788,11 @@ export async function activate(context: vscode.ExtensionContext) {
         .get<boolean>('threading.lockLearnedModel', false);
       const learnedEnabled =
         mode === 'learned' && Boolean(learnedModel?.metrics.accepted);
+      const autoPurgeEnabled = vscode.workspace
+        .getConfiguration('threadAtlas')
+        .get<boolean>('install.autoPurgeOldVersions', true);
+      const legacyRunner = legacyRunnerCommand;
+      const legacyWslRunner = legacyWslRunnerCommand;
 
       const lines = [
         'Thread Atlas Diagnostic Report',
@@ -2038,9 +2801,29 @@ export async function activate(context: vscode.ExtensionContext) {
         `Extension version: ${extensionVersion}`,
         `Build commit: ${buildInfo.commit ?? 'n/a'}`,
         `Build time: ${buildInfo.builtAt ?? 'n/a'}`,
+        `Build id: ${buildInfo.buildId ?? 'n/a'}`,
+        `Extension path: ${context.extension.extensionPath}`,
+        `Auto purge enabled: ${autoPurgeEnabled ? 'yes' : 'no'}`,
+        `Last purge: ${setupRecord.lastPurgeAt ?? 'n/a'}`,
+        `Purged extensions: ${
+          setupRecord.purgedExtensions?.length
+            ? setupRecord.purgedExtensions.join(', ')
+            : 'n/a'
+        }`,
+        `Purge errors: ${
+          setupRecord.purgeErrors?.length
+            ? setupRecord.purgeErrors.join(' | ')
+            : 'n/a'
+        }`,
         '',
         `Platform: ${process.platform} ${process.arch}`,
         `Hooks path: ${hooksPath}`,
+        `Hooks service user path: ${hooksServiceUserPath ?? 'n/a'}`,
+        `Hooks service project paths: ${
+          hooksServiceProjectPaths.length
+            ? hooksServiceProjectPaths.join(', ')
+            : 'n/a'
+        }`,
         `Hooks location: ${hooksLocation}`,
         'Hooks targets:',
         hooksTargetsReport || 'n/a',
@@ -2050,14 +2833,30 @@ export async function activate(context: vscode.ExtensionContext) {
         `WSL runner command: ${wslRunnerCommand}`,
         `Node path: ${process.execPath}`,
         `Runner path: ${runnerPath || 'n/a'}`,
+        `Windows hooks service: ${windowsHookService ? 'yes' : 'no'}`,
         `Windows hook log: ${windowsLogPath || 'n/a'}`,
         `Windows hook log present: ${windowsLogExists ? 'yes' : 'no'}`,
+        `Hook exec log: ${hookExecLogPath}`,
+        `Hook exec log tail: ${
+          hookExecLogTail
+            ? redactString(hookExecLogTail, replacements, redactionSettings)
+            : 'n/a'
+        }`,
+        `Legacy runner command: ${legacyRunner}`,
+        `Legacy WSL runner command: ${legacyWslRunner}`,
         `THREAD_ATLAS_DATA_DIR: ${process.env.THREAD_ATLAS_DATA_DIR ?? 'unset'}`,
         `Global storage dir: ${context.globalStorageUri.fsPath}`,
         `Hooks installed: ${Object.values(hookStatus).every(Boolean)}`,
         ...Object.entries(hookStatus).map(
           ([eventName, installed]) => `  - ${eventName}: ${installed ? 'OK' : 'missing'}`,
         ),
+        `Hooks log path: ${hooksLogPath ?? 'n/a'}`,
+        `Hooks log roots: ${hooksLogRoots.length ? hooksLogRoots.join(', ') : 'n/a'}`,
+        `Hooks log tail: ${
+          hooksLogTail
+            ? redactString(hooksLogTail, replacements, redactionSettings)
+            : 'n/a'
+        }`,
         '',
         ...hookChainsSummary,
         '',
@@ -2123,6 +2922,22 @@ export async function activate(context: vscode.ExtensionContext) {
       vscode.window.showInformationMessage(
         'Thread Atlas diagnostic report copied to clipboard.',
       );
+    },
+  );
+
+  const openHooksLogCommand = vscode.commands.registerCommand(
+    'threadAtlas.openHooksLog',
+    async () => {
+      const hooksLogRoots = await getHooksLogRoots(extraHooksTargets);
+      const hooksLogPath = await findLatestHooksLogPath(hooksLogRoots);
+      if (!hooksLogPath) {
+        vscode.window.showWarningMessage('Thread Atlas: No hooks log found.');
+        return;
+      }
+      const doc = await vscode.workspace.openTextDocument(
+        vscode.Uri.file(hooksLogPath),
+      );
+      await vscode.window.showTextDocument(doc, { preview: false });
     },
   );
 
@@ -2655,6 +3470,7 @@ export async function activate(context: vscode.ExtensionContext) {
     toggleModelLockCommand,
     resetLearnedModelCommand,
     diagnosticReportCommand,
+    openHooksLogCommand,
     forceHookTestCommand,
     verifySetupCommand,
     selfCheckCommand,

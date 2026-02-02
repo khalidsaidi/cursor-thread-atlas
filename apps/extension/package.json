@@ -2,7 +2,7 @@
   "name": "cursor-thread-atlas",
   "displayName": "Cursor Thread Atlas",
   "description": "Threads across projects for Cursor",
-  "version": "0.0.1",
+  "version": "0.0.17",
   "publisher": "khalidsaidi",
   "repository": {
     "type": "git",
@@ -49,6 +49,7 @@
     "onCommand:threadAtlas.discardCandidateModel",
     "onCommand:threadAtlas.selfCheck",
     "onCommand:threadAtlas.diagnosticReport",
+    "onCommand:threadAtlas.openHooksLog",
     "onCommand:threadAtlas.forceHookTest",
     "onCommand:threadAtlas.installDebugHooks",
     "onCommand:threadAtlas.cleanUninstall"
@@ -202,6 +203,10 @@
         "title": "Thread Atlas: Diagnostic Report"
       },
       {
+        "command": "threadAtlas.openHooksLog",
+        "title": "Thread Atlas: Open Hooks Log"
+      },
+      {
         "command": "threadAtlas.forceHookTest",
         "title": "Thread Atlas: Force Hook Test (Simulate Hooks)"
       },
@@ -304,6 +309,11 @@
           "type": "number",
           "default": 4000,
           "description": "Maximum characters to store or display before truncation."
+        },
+        "threadAtlas.install.autoPurgeOldVersions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically delete older Thread Atlas extension installs on startup."
         }
       }
     }

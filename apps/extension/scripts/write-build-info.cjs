@@ -20,6 +20,7 @@ const buildInfo = {
   version: require(path.join(extensionDir, 'package.json')).version,
   commit,
   builtAt: new Date().toISOString(),
+  buildId: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
 };
 
 const outputPath = path.join(extensionDir, 'build-info.json');

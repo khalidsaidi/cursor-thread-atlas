@@ -30,6 +30,7 @@ export type HookInstallOptions = {
   hooksPath?: string;
   dataDir: string;
   runnerCommand: string;
+  ignoreCommands?: string[];
 };
 
 export type HookUninstallOptions = {
@@ -217,6 +218,40 @@ async function writeHookChains(dataDir: string, chains: HookChainsFile) {
   await fs.writeFile(chainsPath, JSON.stringify(chains, null, 2), 'utf8');
 }
 
+export async function pruneHookChains(
+  dataDir: string,
+  removeCommands: string[],
+): Promise<void> {
+  const chains = await loadHookChains(dataDir);
+  const removeSet = new Set(removeCommands.filter(Boolean));
+  const shouldRemove = (command: string | undefined) => {
+    if (!command) {
+      return false;
+    }
+    if (removeSet.has(command)) {
+      return true;
+    }
+    const lower = command.toLowerCase();
+    return lower.includes('thread-atlas-hook') || lower.includes('threadatlashook');
+  };
+
+  for (const [eventName, entries] of Object.entries(chains.chains)) {
+    const filtered = entries.filter((entry) => {
+      const command =
+        entry.command ??
+        (entry.item && typeof entry.item === 'object'
+          ? getHookCommand(entry.item as HookItem)
+          : typeof entry.item === 'string'
+            ? entry.item
+            : undefined);
+      return !shouldRemove(command);
+    });
+    chains.chains[eventName] = filtered;
+  }
+
+  await writeHookChains(dataDir, chains);
+}
+
 function addChainEntries(
   chains: HookChainsFile,
   eventName: string,
@@ -249,12 +284,22 @@ export async function installHooks(options: HookInstallOptions) {
   const { config } = await loadHooksFile(hooksPath);
   const chains = await loadHookChains(options.dataDir);
   chains.enabled = true;
+  const ignoreCommands = new Set(options.ignoreCommands ?? []);
+  ignoreCommands.add(options.runnerCommand);
 
   for (const eventName of HOOK_EVENTS) {
     const existingItems = normalizeHookItems(config.hooks[eventName]);
-    const filteredItems = existingItems.filter(
-      (item) => getHookCommand(item) !== options.runnerCommand,
-    );
+    const filteredItems = existingItems.filter((item) => {
+      const cmd = getHookCommand(item);
+      if (!cmd) {
+        return true;
+      }
+      const lower = cmd.toLowerCase();
+      if (lower.includes('thread-atlas-hook') || lower.includes('threadatlashook')) {
+        return false;
+      }
+      return !ignoreCommands.has(cmd);
+    });
 
     if (filteredItems.length > 0) {
       addChainEntries(chains, eventName, filteredItems, path.dirname(hooksPath));

@@ -15,11 +15,15 @@ Turn every Cursor chat into a cross-repo thread you can resume anytime.
 - No shell history or terminal output.
 - No cloud sync unless explicitly enabled (local-first default).
 
-### Install hooks (global)
-1) Open Command Palette
-2) Run **Thread Atlas: Install Hooks (Global)**
-3) Restart Cursor
-4) Run **Thread Atlas: Diagnostic Report** to confirm hooks are installed
+### Quick start (60 seconds)
+1) Install the extension
+2) Open the **Thread Atlas** view (Activity Bar)
+3) Click **Enable tracking**
+4) Restart Cursor once
+5) Send a prompt in Cursor Agent - Threads should start appearing
+
+If you prefer the Command Palette:
+- Run **Thread Atlas: Install Hooks (Global)**, then restart.
 
 ### How threads work
 - A **Session** groups hook events for a single conversation.
@@ -57,5 +61,6 @@ Manual actions improve quality and create training examples:
 
 ## Release Notes
 
-### 0.0.1
-- Initial scaffold + hooks ingestion + cross-project threading MVP.
+### 0.0.17
+- Status bar indicator works reliably in Cursor (ASCII + color).
+- Setup panel shows last-event age and updates quickly on live capture.

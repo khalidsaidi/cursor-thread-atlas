@@ -18,6 +18,9 @@ export type SetupState =
 export type SetupInfo = {
   state: SetupState;
   message?: string;
+  lastEventAt?: string | null;
+  liveCapture?: boolean;
+  lastEventAgeSec?: number | null;
 };
 
 type AtlasNodeKind = 'root' | 'thread' | 'session' | 'event' | 'setup';
@@ -97,6 +100,21 @@ function shorten(text: string, limit = 120): string {
     return text;
   }
   return `${text.slice(0, limit)}…`;
+}
+
+function formatAge(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    return 'n/a';
+  }
+  if (seconds < 60) {
+    return `${Math.round(seconds)}s`;
+  }
+  const minutes = seconds / 60;
+  if (minutes < 60) {
+    return `${Math.round(minutes)}m`;
+  }
+  const hours = minutes / 60;
+  return `${Math.round(hours)}h`;
 }
 
 function formatEventLabel(event: LoggedEvent) {
@@ -198,24 +216,28 @@ export class ThreadAtlasTreeProvider
       const isReady = this.setupInfo.state === 'READY';
       const label =
         this.setupInfo.state === 'ERROR'
-          ? 'Setup: Action needed'
+          ? 'Setup'
           : this.setupInfo.state === 'NOT_ENABLED'
-            ? 'Setup: Action needed'
+            ? 'Setup'
             : this.setupInfo.state === 'NEED_RESTART'
-              ? 'Setup: Restart required'
+              ? 'Setup'
               : this.setupInfo.state === 'WAITING_FOR_FIRST_EVENT'
-                ? 'Setup: Waiting for first session'
-                : 'Setup (Ready)';
+                ? 'Setup'
+                : 'Setup';
       nodes.push(
         new AtlasNode(label, 'root', {
           icon: new vscode.ThemeIcon(
-            this.setupInfo.state === 'ERROR' ? 'error' : 'info',
+            this.setupInfo.state === 'READY'
+              ? 'check'
+              : this.setupInfo.state === 'ERROR'
+                ? 'error'
+                : 'warning',
           ),
-          description: this.setupInfo.message,
+          description: this.setupInfo.message ?? 'Action required',
           collapsible:
             isReady && hasData
               ? vscode.TreeItemCollapsibleState.Collapsed
-              : vscode.TreeItemCollapsibleState.Expanded,
+            : vscode.TreeItemCollapsibleState.Expanded,
           contextValue: 'threadAtlas.setupRoot',
         }),
       );
@@ -239,74 +261,17 @@ export class ThreadAtlasTreeProvider
         ? element.label
         : element.label?.toString() ?? '';
     if (element.kind === 'root' && labelText.startsWith('Setup')) {
-      const steps: AtlasNode[] = [];
-      const enableDone =
-        this.setupInfo.state !== 'NOT_ENABLED' && this.setupInfo.state !== 'ERROR';
-      const restartNeeded =
-        this.setupInfo.state === 'NEED_RESTART' ||
-        this.setupInfo.state === 'WAITING_FOR_FIRST_EVENT';
-      const waiting = this.setupInfo.state === 'WAITING_FOR_FIRST_EVENT';
+      const nodes: AtlasNode[] = [];
+      const state = this.setupInfo.state;
+      const liveCapture = Boolean(this.setupInfo.liveCapture);
+      const captureDone = Boolean(this.setupInfo.lastEventAt);
+      const lastEventAge =
+        typeof this.setupInfo.lastEventAgeSec === 'number'
+          ? `${formatAge(this.setupInfo.lastEventAgeSec)} ago`
+          : null;
 
-      steps.push(
-        new AtlasNode('Step 1: Enable tracking', 'setup', {
-          description: enableDone ? 'Done' : 'Click to enable',
-          icon: new vscode.ThemeIcon(enableDone ? 'check' : 'circle-large-outline'),
-          command: {
-            title: 'Enable Tracking',
-            command: 'threadAtlas.installHooks',
-          },
-        }),
-      );
-      steps.push(
-        new AtlasNode('Step 2: Restart Cursor', 'setup', {
-          description: restartNeeded ? 'Click to restart' : 'After enabling',
-          icon: new vscode.ThemeIcon(
-            restartNeeded ? 'refresh' : 'circle-large-outline',
-          ),
-          command: restartNeeded
-            ? { title: 'Restart', command: 'threadAtlas.restartCursor' }
-            : undefined,
-        }),
-      );
-      steps.push(
-        new AtlasNode('Step 3: Waiting for first session…', 'setup', {
-          description: waiting ? 'Listening for events' : 'Complete after restart',
-          icon: new vscode.ThemeIcon(waiting ? 'sync~spin' : 'circle-large-outline'),
-        }),
-      );
-
-      steps.push(
-        new AtlasNode('Verify setup', 'setup', {
-          description: 'Runs a quick self-check',
-          icon: new vscode.ThemeIcon('beaker'),
-          command: {
-            title: 'Verify setup',
-            command: 'threadAtlas.verifySetup',
-          },
-        }),
-      );
-
-      steps.push(
-        new AtlasNode('Privacy / what’s captured', 'setup', {
-          description: 'Read the data capture summary',
-          icon: new vscode.ThemeIcon('shield'),
-          command: {
-            title: 'Open privacy info',
-            command: 'threadAtlas.openPrivacy',
-          },
-        }),
-      );
-
-      steps.push(
-        new AtlasNode('Advanced', 'root', {
-          icon: new vscode.ThemeIcon('tools'),
-          collapsible: vscode.TreeItemCollapsibleState.Collapsed,
-          contextValue: 'threadAtlas.advancedRoot',
-        }),
-      );
-
-      if (this.setupInfo.state === 'ERROR' && this.setupInfo.message) {
-        steps.unshift(
+      if (state === 'ERROR' && this.setupInfo.message) {
+        nodes.push(
           new AtlasNode(`Setup error: ${this.setupInfo.message}`, 'setup', {
             icon: new vscode.ThemeIcon('error'),
             tooltip: this.setupInfo.message,
@@ -314,7 +279,70 @@ export class ThreadAtlasTreeProvider
         );
       }
 
-      return steps;
+      if (state === 'NOT_ENABLED' || state === 'ERROR') {
+        nodes.push(
+          new AtlasNode('Enable tracking', 'setup', {
+            description: 'Install hooks (global) for cross-project threads',
+            icon: new vscode.ThemeIcon('plug'),
+            command: {
+              title: 'Enable tracking',
+              command: 'threadAtlas.installHooks',
+            },
+          }),
+        );
+      } else if (state === 'NEED_RESTART') {
+        nodes.push(
+          new AtlasNode('Restart Cursor', 'setup', {
+            description: 'Required once after installing hooks',
+            icon: new vscode.ThemeIcon('debug-restart'),
+            command: { title: 'Restart', command: 'threadAtlas.restartCursor' },
+          }),
+        );
+      } else if (state === 'WAITING_FOR_FIRST_EVENT') {
+        nodes.push(
+          new AtlasNode('Waiting for first session', 'setup', {
+            description: 'Send a prompt in Cursor Agent to start capture',
+            icon: new vscode.ThemeIcon('sync~spin'),
+          }),
+        );
+      } else if (state === 'READY') {
+        nodes.push(
+          new AtlasNode('Tracking enabled', 'setup', {
+            description: liveCapture
+              ? `Live capture (${lastEventAge ?? 'just now'})`
+              : captureDone
+                ? `Last capture: ${lastEventAge ?? 'recently'}`
+                : 'Enabled',
+            icon: new vscode.ThemeIcon(liveCapture ? 'circle-filled' : 'check'),
+          }),
+        );
+      }
+
+      nodes.push(
+        new AtlasNode('Verify setup', 'setup', {
+          description: 'Quick diagnostic report',
+          icon: new vscode.ThemeIcon('beaker'),
+          command: {
+            title: 'Verify setup',
+            command: 'threadAtlas.verifySetup',
+          },
+        }),
+        new AtlasNode('Privacy & capture details', 'setup', {
+          description: 'What is stored locally (and what is not)',
+          icon: new vscode.ThemeIcon('shield'),
+          command: {
+            title: 'Open privacy info',
+            command: 'threadAtlas.openPrivacy',
+          },
+        }),
+        new AtlasNode('Advanced', 'root', {
+          icon: new vscode.ThemeIcon('tools'),
+          collapsible: vscode.TreeItemCollapsibleState.Collapsed,
+          contextValue: 'threadAtlas.advancedRoot',
+        }),
+      );
+
+      return nodes;
     }
 
     if (element.kind === 'root' && element.label === 'Advanced') {
@@ -333,6 +361,14 @@ export class ThreadAtlasTreeProvider
           command: {
             title: 'Diagnostic Report',
             command: 'threadAtlas.diagnosticReport',
+          },
+        }),
+        new AtlasNode('Open Hooks Log', 'setup', {
+          description: 'Opens Cursor hooks log (if present)',
+          icon: new vscode.ThemeIcon('file-text'),
+          command: {
+            title: 'Open Hooks Log',
+            command: 'threadAtlas.openHooksLog',
           },
         }),
         new AtlasNode('Self Check', 'setup', {

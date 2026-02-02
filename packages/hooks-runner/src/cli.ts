@@ -124,12 +124,49 @@ function runHookCommand(
   baseDir?: string,
 ): Promise<{ stdout: string; stderr: string; code: number | null }> {
   return new Promise((resolve) => {
-    const child = spawn(command, {
-      shell: true,
-      cwd: baseDir || process.cwd(),
-      env: process.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    const trimmed = command.trim();
+
+    const isWindowsCmd = /^cmd(?:\.exe)?\s+\/c\b/i.test(trimmed);
+    const isWin32 = process.platform === 'win32';
+    const isWsl =
+      !isWin32 && (Boolean(process.env.WSL_INTEROP) || Boolean(process.env.WSL_DISTRO_NAME));
+
+    const stripCmdPrefix = (value: string) =>
+      value.replace(/^cmd(?:\.exe)?\s+\/c\s+/i, '').trim();
+    const wslToWindowsPath = (value: string): string | null => {
+      const match = value.match(/^\/mnt\/([a-zA-Z])\/(.*)$/);
+      if (!match) {
+        return null;
+      }
+      const drive = match[1].toUpperCase();
+      const rest = match[2].replace(/\//g, '\\');
+      return `${drive}:\\${rest}`;
+    };
+
+    const runViaCmdExe = () => {
+      const cmdExeCandidates = ['cmd.exe', '/mnt/c/Windows/System32/cmd.exe'];
+      const cmdExe = cmdExeCandidates[0];
+      const stripped = stripCmdPrefix(trimmed);
+      const winBaseDir = baseDir ? wslToWindowsPath(baseDir) : null;
+      const cmdLine = winBaseDir ? `cd /d "${winBaseDir}" & ${stripped}` : stripped;
+      return spawn(cmdExe, ['/c', cmdLine], {
+        shell: false,
+        windowsHide: true,
+        cwd: process.cwd(),
+        env: process.env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    };
+
+    const child =
+      isWindowsCmd && isWsl
+        ? runViaCmdExe()
+        : spawn(command, {
+            shell: true,
+            cwd: baseDir || process.cwd(),
+            env: process.env,
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
 
     let stdout = '';
     let stderr = '';
@@ -142,6 +179,13 @@ function runHookCommand(
     });
     child.stderr.on('data', (chunk) => {
       stderr += chunk;
+    });
+    child.on('error', (error) => {
+      resolve({
+        stdout,
+        stderr: `${stderr}${stderr ? '\n' : ''}${error instanceof Error ? error.message : String(error)}`,
+        code: -1,
+      });
     });
     child.on('close', (code) => {
       resolve({ stdout, stderr, code });

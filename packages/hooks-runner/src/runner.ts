@@ -24,7 +24,23 @@ export async function processHookPayload(
   await fs.mkdir(threadDir, { recursive: true });
   const eventsPath = path.join(threadDir, 'events.jsonl');
   await fs.appendFile(eventsPath, `${JSON.stringify(normalized)}\n`, 'utf8');
+  await writeLastEvent(dataDir, normalized);
   return { normalized, eventsPath };
+}
+
+async function writeLastEvent(
+  dataDir: string,
+  event: NormalizedHookEvent,
+): Promise<void> {
+  const stateDir = path.join(dataDir, 'state');
+  await fs.mkdir(stateDir, { recursive: true });
+  const payload = {
+    ts: event.ts,
+    hook_event_name: event.hook_event_name,
+    conversation_id: event.conversation_id,
+  };
+  const target = path.join(stateDir, 'last-event.json');
+  await fs.writeFile(target, JSON.stringify(payload, null, 2), 'utf8');
 }
 
 export async function appendErrorLog(dataDir: string, message: string) {

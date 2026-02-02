@@ -39,3 +39,8 @@
 - 2026-02-02: Fallback to scanning /mnt/c/Users for Windows hooks.json when APPDATA lookup fails.
 - 2026-02-02: Add Windows hook execution log and expose log status in diagnostics.
 - 2026-02-02: Add debug hooks install command to validate Windows hook firing.
+- 2026-02-02: Status bar indicator now uses plain ASCII + theme colors (Cursor may strip codicons/non-ASCII).
+- 2026-02-02: Live capture: hook runner writes state/last-event.json; extension watches for changes to refresh within seconds.
+- 2026-02-02: Setup panel simplified to a guided, low-clutter onboarding (Enable / Restart / Waiting / Tracking enabled).
+- 2026-02-02: Hooks config reads/writes moved to Node fs for reliability in WSL/Cursor-server setups.
+- 2026-02-02: Added/expanded headless verification script to validate active hooks.json path and runner writes (no Cursor UI needed).
