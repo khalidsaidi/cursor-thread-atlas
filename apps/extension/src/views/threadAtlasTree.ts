@@ -192,11 +192,17 @@ export class ThreadAtlasTreeProvider
   async getChildren(element?: AtlasNode): Promise<AtlasNode[]> {
     if (!element) {
       const nodes: AtlasNode[] = [];
-      if (this.setupInfo.state !== 'READY') {
+      const hasData =
+        this.stateManager.getSessions().length > 0 ||
+        this.stateManager.getThreads().length > 0;
+      const showSetup = this.setupInfo.state !== 'READY' || !hasData;
+      if (showSetup) {
         const label =
           this.setupInfo.state === 'ERROR'
             ? 'Setup: Action needed'
-            : 'Setup';
+            : hasData
+              ? 'Setup'
+              : 'Setup: Waiting for first session';
         nodes.push(
           new AtlasNode(label, 'root', {
             icon: new vscode.ThemeIcon(

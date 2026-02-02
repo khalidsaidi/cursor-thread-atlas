@@ -27,3 +27,4 @@
 - 2026-02-02: Updated hooks installation to target all detected Cursor user paths.
 - 2026-02-02: Fixed hooks runner build to avoid double-shebang crash in packaged runner.
 - 2026-02-02: Added clean uninstall command to remove hooks and local data.
+- 2026-02-02: Show setup panel until first session is captured even if setup is marked ready.

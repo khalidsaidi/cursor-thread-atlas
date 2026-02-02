@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
-  "status": "uninstall-hardening",
-  "notes": "Added clean uninstall command to remove hooks + local data; fixed hook runner double-shebang crash.",
+  "status": "setup-visibility",
+  "notes": "Setup panel remains visible until first session captured; clean uninstall command removes hooks + data; hook runner double-shebang crash fixed.",
   "updatedAt": "2026-02-02"
 }
