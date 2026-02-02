@@ -2,6 +2,6 @@
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
   "status": "gp-governance-hardening",
-  "notes": "Diagnostic report, link-gate guardrails, negative tests, and GP governance checks implemented.",
+  "notes": "Expanded diagnostic report (hooks/chains), added model lock/reset controls, install-test checklist updates, and VSIX packaging script.",
   "updatedAt": "2026-02-02"
 }

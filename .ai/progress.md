@@ -14,3 +14,4 @@
 - 2026-02-02: Added cross-repo threading acceptance test and tuned baseline threshold for clustering.
 - 2026-02-02: Added GP engine scaffolding + learned threading command, explainability hook, and threading mode setting.
 - 2026-02-02: Added diagnostic report, link-gate guardrails, negative threading tests, and GP governance hardening.
+- 2026-02-02: Expanded diagnostic report (hooks/chains), added model lock/reset controls, updated install checklist, and added VSIX packaging script.
