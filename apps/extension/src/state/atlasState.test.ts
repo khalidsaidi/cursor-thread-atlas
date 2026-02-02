@@ -123,4 +123,84 @@ describe('AtlasStateManager cross-repo simulation', () => {
     expect(sessions.length).toBe(3);
     expect(allAssigned).toBe(true);
   });
+
+  it('keeps unrelated cross-repo sessions separated', async () => {
+    const localDir = path.join(
+      os.tmpdir(),
+      `thread-atlas-test-unrelated-${Date.now()}-${Math.floor(
+        Math.random() * 1000,
+      )}`,
+    );
+    await writeEvents(
+      localDir,
+      'conv-auth',
+      '/repo-auth',
+      'Auth: refresh token bug investigation.',
+      'Investigate auth refresh token bug in login flow.',
+      '/repo-auth/src/auth/refresh.ts',
+    );
+    await writeEvents(
+      localDir,
+      'conv-ui',
+      '/repo-ui',
+      'UI: update landing page typography and layout.',
+      'Adjust hero typography and spacing for the landing page.',
+      '/repo-ui/src/components/Hero.tsx',
+    );
+    await writeEvents(
+      localDir,
+      'conv-infra',
+      '/repo-infra',
+      'Infra: tighten CI pipeline caching for build artifacts.',
+      'Tune CI caching and artifact retention policies.',
+      '/repo-infra/ci/cache.yaml',
+    );
+
+    const manager = await AtlasStateManager.create(localDir);
+    await manager.refreshFromEvents();
+
+    const threads = manager.getThreads();
+    const sessions = manager.getSessions();
+    const uniqueThreads = new Set(sessions.map((session) => session.threadId));
+    expect(threads.length).toBe(3);
+    expect(uniqueThreads.size).toBe(3);
+
+    await fs.rm(localDir, { recursive: true, force: true });
+  });
+
+  it('keeps same-repo different topics in separate threads', async () => {
+    const localDir = path.join(
+      os.tmpdir(),
+      `thread-atlas-test-same-repo-${Date.now()}-${Math.floor(
+        Math.random() * 1000,
+      )}`,
+    );
+    await writeEvents(
+      localDir,
+      'conv-topic-a',
+      '/repo-shared',
+      'Topic A: authentication refresh edge cases.',
+      'Review auth refresh edge cases and retry logic.',
+      '/repo-shared/src/auth/refresh.ts',
+    );
+    await writeEvents(
+      localDir,
+      'conv-topic-b',
+      '/repo-shared',
+      'Topic B: UI redesign for settings panel.',
+      'Draft redesign for settings panel layout and spacing.',
+      '/repo-shared/src/ui/SettingsPanel.tsx',
+    );
+
+    const manager = await AtlasStateManager.create(localDir);
+    await manager.refreshFromEvents();
+
+    const threads = manager.getThreads();
+    const sessions = manager.getSessions();
+    const uniqueThreads = new Set(sessions.map((session) => session.threadId));
+    expect(threads.length).toBe(2);
+    expect(uniqueThreads.size).toBe(2);
+
+    await fs.rm(localDir, { recursive: true, force: true });
+  });
 });

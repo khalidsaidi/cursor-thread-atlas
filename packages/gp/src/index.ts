@@ -176,6 +176,50 @@ export function countNodes(node: ProgramNode): number {
   }
 }
 
+export function programDepth(node: ProgramNode): number {
+  switch (node.type) {
+    case 'const':
+    case 'feature':
+      return 1;
+    case 'add':
+    case 'sub':
+    case 'mul':
+    case 'div':
+    case 'min':
+    case 'max':
+      return 1 + Math.max(programDepth(node.left), programDepth(node.right));
+    case 'clamp01':
+    case 'sigmoid':
+      return 1 + programDepth(node.value);
+    case 'if':
+      return (
+        1 +
+        Math.max(
+          programDepth(node.then),
+          programDepth(node.else),
+          conditionDepth(node.condition),
+        )
+      );
+    default:
+      return 1;
+  }
+}
+
+function conditionDepth(node: ConditionNode): number {
+  switch (node.type) {
+    case 'gt':
+    case 'lt':
+      return 1 + Math.max(programDepth(node.left), programDepth(node.right));
+    case 'and':
+    case 'or':
+      return 1 + Math.max(conditionDepth(node.left), conditionDepth(node.right));
+    case 'not':
+      return 1 + conditionDepth(node.value);
+    default:
+      return 1;
+  }
+}
+
 function countConditionNodes(node: ConditionNode): number {
   switch (node.type) {
     case 'gt':

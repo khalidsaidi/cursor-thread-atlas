@@ -15,5 +15,14 @@ export type GpModel = {
     baselineAccuracy: number;
     accepted: boolean;
     margin: number;
+    trainingExamplesCount?: number;
+    holdoutExamplesCount?: number;
+    pairwiseAccuracyTrain?: number;
+    pairwiseAccuracyHoldout?: number;
+    pairwiseCountTrain?: number;
+    pairwiseCountHoldout?: number;
+    parsimonyPenalty?: number;
+    runtimeMs?: number;
+    seed?: number;
   };
 };

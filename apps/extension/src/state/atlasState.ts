@@ -34,6 +34,10 @@ const DEFAULT_BASELINE_CONFIG = {
     threadSizeLog: 0,
     continuation: 0,
   },
+  linkGate: {
+    minTextSim: 0.35,
+    minFileOverlap: 0.1,
+  },
 };
 const STOPWORDS = new Set([
   'the',
@@ -135,6 +139,10 @@ type BaselineConfig = {
   version: number;
   threshold: number;
   weights: ScoreFeatures;
+  linkGate: {
+    minTextSim: number;
+    minFileOverlap: number;
+  };
 };
 
 type StateFiles = {
@@ -222,6 +230,10 @@ async function loadBaselineConfig(dataDir: string): Promise<BaselineConfig> {
       weights: {
         ...DEFAULT_BASELINE_CONFIG.weights,
         ...parsed.weights,
+      },
+      linkGate: {
+        ...DEFAULT_BASELINE_CONFIG.linkGate,
+        ...(parsed.linkGate ?? {}),
       },
     };
   } catch (error) {
@@ -454,6 +466,38 @@ function computeConfidence(scores: ThreadScore[], picked: ThreadScore): number {
     return 0.5;
   }
   return Math.exp(picked.score) / sum;
+}
+
+function computeConfidenceLabel(scoreGap: number | undefined): 'low' | 'medium' | 'high' {
+  if (scoreGap === undefined) {
+    return 'medium';
+  }
+  if (scoreGap < 0.05) {
+    return 'low';
+  }
+  if (scoreGap < 0.15) {
+    return 'medium';
+  }
+  return 'high';
+}
+
+function passesLinkGate(
+  features: ScoreFeatures,
+  config: BaselineConfig,
+): boolean {
+  if (features.textSim >= config.linkGate.minTextSim) {
+    return true;
+  }
+  if (features.fileOverlap >= config.linkGate.minFileOverlap) {
+    return true;
+  }
+  if (features.continuation >= 1) {
+    return true;
+  }
+  if (features.pinned >= 1) {
+    return true;
+  }
+  return false;
 }
 
 function emptyFeatures(): ScoreFeatures {
@@ -831,9 +875,12 @@ export class AtlasStateManager {
 
       const best = candidateScores[0];
       const second = candidateScores[1];
+      const scoreGap =
+        best && second ? Math.max(0, best.score - second.score) : undefined;
 
       if (!assignedThreadId) {
-        if (!best || best.score < baselineConfig.threshold) {
+        const linkAllowed = best ? passesLinkGate(best.features, baselineConfig) : false;
+        if (!best || best.score < baselineConfig.threshold || !linkAllowed) {
           const createdAt = session.startedAt || now.toISOString();
           const threadId = randomUUID();
           const plan = createEmptyPlan(now.toISOString());
@@ -863,6 +910,8 @@ export class AtlasStateManager {
       session.assignedThreadId = assignedThreadId;
       session.bestScore = best?.score;
       session.secondBestScore = second?.score;
+      session.scoreGap = scoreGap;
+      session.confidenceLabel = computeConfidenceLabel(scoreGap);
 
       const assignedCandidate = candidateScores.find(
         (candidate) => candidate.thread.threadId === assignedThreadId,
@@ -871,6 +920,9 @@ export class AtlasStateManager {
         session.assignedScore = assignedCandidate.score;
         session.scoreFeatures = assignedCandidate.features;
         session.confidence = computeConfidence(candidateScores, assignedCandidate);
+        if (session.confidenceLabel === 'low') {
+          session.confidence = Math.min(session.confidence, 0.49);
+        }
       } else {
         session.assignedScore = assignedThreadId ? 1 : undefined;
         session.scoreFeatures = emptyFeatures();

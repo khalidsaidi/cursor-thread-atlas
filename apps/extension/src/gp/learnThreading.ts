@@ -5,6 +5,8 @@ import {
   evaluateFitness,
   evaluateProgram,
   programToString,
+  countNodes,
+  programDepth,
   type FeatureVector,
   type TrainingExample,
 } from './engine';
@@ -39,8 +41,30 @@ export type TrainOptions = {
   maxNodes: number;
   seed: number;
   minExamples: number;
+  minMoveActions: number;
+  minPairwise: number;
   holdoutFraction: number;
   acceptanceMargin: number;
+};
+
+export type TrainingStats = {
+  moveActions: number;
+  examples: number;
+  pairwise: number;
+  lastActionAt?: string;
+  lastExampleAt?: string;
+};
+
+type TrainingExampleRecord = {
+  ts: number;
+  example: TrainingExample;
+  pairwise: number;
+};
+
+export type TrainResult = {
+  model?: GpModel;
+  stats: TrainingStats;
+  reason?: string;
 };
 
 function baselineScore(features: FeatureVector, config: BaselineConfig): number {
@@ -117,15 +141,79 @@ function shuffle<T>(items: T[], seed: number): T[] {
   return copy;
 }
 
-export async function loadTrainingExamples(dataDir: string): Promise<TrainingExample[]> {
+export async function getTrainingStats(dataDir: string): Promise<TrainingStats> {
+  const actionsPath = path.join(dataDir, 'training', 'actions.jsonl');
+  const examplesPath = path.join(dataDir, 'training', 'examples.jsonl');
+
+  let moveActions = 0;
+  let lastActionAt: string | undefined;
+  try {
+    const raw = await fs.readFile(actionsPath, 'utf8');
+    const lines = raw.split('\n').filter((line) => line.trim().length > 0);
+    for (const line of lines) {
+      try {
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        if (parsed.type === 'MOVE_SESSION') {
+          moveActions += 1;
+        }
+        if (typeof parsed.ts === 'string') {
+          lastActionAt = parsed.ts;
+        }
+      } catch {
+        continue;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  let examples = 0;
+  let pairwise = 0;
+  let lastExampleAt: string | undefined;
+  try {
+    const raw = await fs.readFile(examplesPath, 'utf8');
+    const lines = raw.split('\n').filter((line) => line.trim().length > 0);
+    for (const line of lines) {
+      try {
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        if (parsed.type === 'move_session') {
+          examples += 1;
+          const negatives = Array.isArray(parsed.negatives) ? parsed.negatives.length : 0;
+          pairwise += negatives;
+        }
+        if (typeof parsed.ts === 'string') {
+          lastExampleAt = parsed.ts;
+        }
+      } catch {
+        continue;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return {
+    moveActions,
+    examples,
+    pairwise,
+    lastActionAt,
+    lastExampleAt,
+  };
+}
+
+export async function loadTrainingExamples(
+  dataDir: string,
+): Promise<TrainingExampleRecord[]> {
   const examplesPath = path.join(dataDir, 'training', 'examples.jsonl');
   try {
     const raw = await fs.readFile(examplesPath, 'utf8');
     const lines = raw.split('\n').filter((line) => line.trim().length > 0);
-    const examples: TrainingExample[] = [];
+    const examples: TrainingExampleRecord[] = [];
     for (const line of lines) {
       try {
         const parsed = JSON.parse(line) as Record<string, unknown>;
+        const tsValue =
+          typeof parsed.ts === 'string' ? Date.parse(parsed.ts) : Date.now();
         if (parsed.type === 'move_session') {
           const chosenFeatures = parseFeatureVector(parsed.chosenFeatures);
           const negativesRaw = Array.isArray(parsed.negatives)
@@ -137,13 +225,21 @@ export async function loadTrainingExamples(dataDir: string): Promise<TrainingExa
             .map((features) => ({ features }));
           if (chosenFeatures && negatives.length > 0) {
             examples.push({
-              type: 'move_session',
-              chosenFeatures,
-              negatives,
+              ts: Number.isNaN(tsValue) ? 0 : tsValue,
+              pairwise: negatives.length,
+              example: {
+                type: 'move_session',
+                chosenFeatures,
+                negatives,
+              },
             });
           }
         } else if (parsed.type === 'merge_threads') {
-          examples.push({ type: 'merge_threads' });
+          examples.push({
+            ts: Number.isNaN(tsValue) ? 0 : tsValue,
+            pairwise: 0,
+            example: { type: 'merge_threads' },
+          });
         }
       } catch {
         continue;
@@ -156,14 +252,20 @@ export async function loadTrainingExamples(dataDir: string): Promise<TrainingExa
 }
 
 function splitExamples(
-  examples: TrainingExample[],
+  records: TrainingExampleRecord[],
   holdoutFraction: number,
   seed: number,
-): { train: TrainingExample[]; holdout: TrainingExample[] } {
-  const shuffled = shuffle(examples, seed);
-  const holdoutSize = Math.max(1, Math.floor(shuffled.length * holdoutFraction));
-  const holdout = shuffled.slice(0, holdoutSize);
-  const train = shuffled.slice(holdoutSize);
+): { train: TrainingExampleRecord[]; holdout: TrainingExampleRecord[] } {
+  const sorted = records.slice().sort((a, b) => a.ts - b.ts);
+  const holdoutSize = Math.max(1, Math.floor(sorted.length * holdoutFraction));
+  const holdout = sorted.slice(-holdoutSize);
+  const train = sorted.slice(0, Math.max(0, sorted.length - holdoutSize));
+  if (train.length === 0) {
+    const shuffled = shuffle(sorted, seed);
+    const fallbackHoldout = shuffled.slice(0, holdoutSize);
+    const fallbackTrain = shuffled.slice(holdoutSize);
+    return { train: fallbackTrain, holdout: fallbackHoldout };
+  }
   return { train, holdout };
 }
 
@@ -191,19 +293,46 @@ function evaluateAccuracy(
 export async function trainGpModel(
   dataDir: string,
   options: TrainOptions,
-): Promise<GpModel | null> {
-  const examples = await loadTrainingExamples(dataDir);
-  if (examples.length < options.minExamples) {
-    return null;
+): Promise<TrainResult> {
+  const stats = await getTrainingStats(dataDir);
+  if (stats.moveActions < options.minMoveActions) {
+    return {
+      stats,
+      reason: `Need at least ${options.minMoveActions} move_session actions.`,
+    };
+  }
+  if (stats.pairwise < options.minPairwise) {
+    return {
+      stats,
+      reason: `Need at least ${options.minPairwise} pairwise examples.`,
+    };
+  }
+
+  const records = await loadTrainingExamples(dataDir);
+  if (stats.examples < options.minExamples) {
+    return {
+      stats,
+      reason: `Need at least ${options.minExamples} training examples.`,
+    };
   }
 
   const baselineConfig = await loadBaselineConfig(dataDir);
   const { train, holdout } = splitExamples(
-    examples,
+    records,
     options.holdoutFraction,
     options.seed,
   );
-  const evolution = evolve(train, {
+  const trainExamples = train.map((record) => record.example);
+  const holdoutExamples = holdout.map((record) => record.example);
+  const pairwiseTrain = train.reduce((sum, record) => sum + record.pairwise, 0);
+  const pairwiseHoldout = holdout.reduce(
+    (sum, record) => sum + record.pairwise,
+    0,
+  );
+
+  const start = Date.now();
+  const parsimonyPenalty = 0.002;
+  const evolution = evolve(trainExamples, {
     populationSize: options.populationSize,
     generations: options.generations,
     maxDepth: options.maxDepth,
@@ -213,22 +342,62 @@ export async function trainGpModel(
     eliteFraction: 0.1,
     mutationRate: 0.3,
     crossoverRate: 0.7,
-    parsimonyPenalty: 0.002,
+    parsimonyPenalty,
   });
+  const runtimeMs = Date.now() - start;
 
   const trainFitness = evaluateFitness(
     evolution.bestProgram,
-    train,
-    0.002,
+    trainExamples,
+    parsimonyPenalty,
   );
-  const holdoutAccuracy = evaluateAccuracy(holdout, (features) =>
+
+  const holdoutAccuracy = evaluateAccuracy(holdoutExamples, (features) =>
     evaluateProgram(evolution.bestProgram, features),
   );
-  const baselineAccuracy = evaluateAccuracy(holdout, (features) =>
+  const baselineAccuracy = evaluateAccuracy(holdoutExamples, (features) =>
     baselineScore(features, baselineConfig),
   );
+
   const accepted =
     holdoutAccuracy >= baselineAccuracy + options.acceptanceMargin;
+
+  const nodeCount = countNodes(evolution.bestProgram);
+  const depth = programDepth(evolution.bestProgram);
+  if (nodeCount > options.maxNodes || depth > options.maxDepth) {
+    return {
+      stats,
+      reason: 'Learned model violated node/depth constraints.',
+    };
+  }
+
+  const randomSampleSafe = (() => {
+    for (let i = 0; i < 50; i += 1) {
+      const features: FeatureVector = {
+        textSim: Math.random(),
+        recency: Math.random(),
+        fileOverlap: Math.random(),
+        sameProject: Math.random(),
+        pinned: Math.random(),
+        threadStatusActive: Math.random(),
+        sessionTimeOfDay: Math.random(),
+        threadSizeLog: Math.random(),
+        continuation: Math.random(),
+      };
+      const value = evaluateProgram(evolution.bestProgram, features);
+      if (!Number.isFinite(value)) {
+        return false;
+      }
+    }
+    return true;
+  })();
+
+  if (!randomSampleSafe) {
+    return {
+      stats,
+      reason: 'Learned model produced invalid scores.',
+    };
+  }
 
   const model: GpModel = {
     version: 1,
@@ -243,11 +412,20 @@ export async function trainGpModel(
       baselineAccuracy,
       accepted,
       margin: options.acceptanceMargin,
+      trainingExamplesCount: trainExamples.length,
+      holdoutExamplesCount: holdoutExamples.length,
+      pairwiseAccuracyTrain: trainFitness.accuracy,
+      pairwiseAccuracyHoldout: holdoutAccuracy,
+      pairwiseCountTrain: pairwiseTrain,
+      pairwiseCountHoldout: pairwiseHoldout,
+      parsimonyPenalty,
+      runtimeMs,
+      seed: options.seed,
     },
   };
 
   const modelPath = path.join(dataDir, 'model', 'gp-model.json');
   await fs.mkdir(path.dirname(modelPath), { recursive: true });
   await fs.writeFile(modelPath, JSON.stringify(model, null, 2), 'utf8');
-  return model;
+  return { model, stats };
 }

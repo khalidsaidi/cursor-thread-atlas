@@ -31,7 +31,10 @@
     "onCommand:threadAtlas.pauseThread",
     "onCommand:threadAtlas.markThreadActive",
     "onCommand:threadAtlas.improveThreading",
-    "onCommand:threadAtlas.explainThread"
+    "onCommand:threadAtlas.explainThread",
+    "onCommand:threadAtlas.revertToBaseline",
+    "onCommand:threadAtlas.viewLearnedFormula",
+    "onCommand:threadAtlas.diagnosticReport"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -132,6 +135,18 @@
       {
         "command": "threadAtlas.explainThread",
         "title": "Thread Atlas: Why This Thread?"
+      },
+      {
+        "command": "threadAtlas.revertToBaseline",
+        "title": "Thread Atlas: Revert to Baseline"
+      },
+      {
+        "command": "threadAtlas.viewLearnedFormula",
+        "title": "Thread Atlas: View Learned Formula"
+      },
+      {
+        "command": "threadAtlas.diagnosticReport",
+        "title": "Thread Atlas: Diagnostic Report"
       }
     ],
     "menus": {

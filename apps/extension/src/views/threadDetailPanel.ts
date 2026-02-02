@@ -54,11 +54,27 @@ export function buildResumeText(thread: Thread, sessions: Session[] = []): strin
   return lines.join('\n');
 }
 
+export type ModelStatus = {
+  mode: 'baseline' | 'learned';
+  learned?: {
+    accepted: boolean;
+    trainedAt?: string;
+    holdoutAccuracy?: number;
+    baselineAccuracy?: number;
+    trainingExamplesCount?: number;
+    pairwiseExamplesCount?: number;
+  };
+};
+
 export async function openThreadDetailPanel(
   thread: Thread,
   sessions: Session[],
   onResume: (text: string) => Promise<void>,
   onExplain?: () => Promise<void>,
+  onImprove?: () => Promise<void>,
+  onRevert?: () => Promise<void>,
+  onViewFormula?: () => Promise<void>,
+  modelStatus?: ModelStatus,
 ) {
   const panel = vscode.window.createWebviewPanel(
     'threadAtlas.threadDetail',
@@ -92,6 +108,13 @@ export async function openThreadDetailPanel(
   const fileItems = uniqueFiles
     .map((file) => `<li>${escapeHtml(file)}</li>`)
     .join('');
+
+  const learnedStatus = modelStatus?.learned;
+  const learnedLine = learnedStatus
+    ? `Learned: ${learnedStatus.accepted ? 'Accepted' : 'Not accepted'}${
+        learnedStatus.trainedAt ? ` • ${escapeHtml(learnedStatus.trainedAt)}` : ''
+      } • Holdout ${learnedStatus.holdoutAccuracy?.toFixed?.(2) ?? 'n/a'}`
+    : 'Learned: Not trained';
 
   panel.webview.html = `
     <!DOCTYPE html>
@@ -199,7 +222,28 @@ export async function openThreadDetailPanel(
         <div class="actions">
           <button id="resume">Copy Resume</button>
           <button id="explain" class="secondary">Why this thread?</button>
+          <button id="improve" class="secondary">Improve Threading</button>
+          <button id="revert" class="secondary">Revert to Baseline</button>
+          <button id="formula" class="secondary">View Learned Formula</button>
           <button id="refresh" class="secondary">Refresh</button>
+        </div>
+        <div class="section">
+          <h2>Threading Model</h2>
+          <div class="summary">
+            Mode: ${escapeHtml(modelStatus?.mode ?? 'baseline')}
+          </div>
+          <div class="summary">
+            ${learnedLine}
+          </div>
+          ${
+            learnedStatus
+              ? `<div class="summary">Training data: ${
+                  learnedStatus.trainingExamplesCount ?? 'n/a'
+                } examples, ${
+                  learnedStatus.pairwiseExamplesCount ?? 'n/a'
+                } pairwise</div>`
+              : ''
+          }
         </div>
         <div class="section">
           <h2>Sessions</h2>
@@ -217,6 +261,15 @@ export async function openThreadDetailPanel(
           document.getElementById('explain').addEventListener('click', () => {
             vscode.postMessage({ command: 'explain' });
           });
+          document.getElementById('improve').addEventListener('click', () => {
+            vscode.postMessage({ command: 'improve' });
+          });
+          document.getElementById('revert').addEventListener('click', () => {
+            vscode.postMessage({ command: 'revert' });
+          });
+          document.getElementById('formula').addEventListener('click', () => {
+            vscode.postMessage({ command: 'formula' });
+          });
           document.getElementById('refresh').addEventListener('click', () => {
             vscode.postMessage({ command: 'refresh' });
           });
@@ -231,10 +284,28 @@ export async function openThreadDetailPanel(
     }
     if (message?.command === 'refresh') {
       panel.dispose();
-      await openThreadDetailPanel(thread, sessions, onResume, onExplain);
+      await openThreadDetailPanel(
+        thread,
+        sessions,
+        onResume,
+        onExplain,
+        onImprove,
+        onRevert,
+        onViewFormula,
+        modelStatus,
+      );
     }
     if (message?.command === 'explain' && onExplain) {
       await onExplain();
+    }
+    if (message?.command === 'improve' && onImprove) {
+      await onImprove();
+    }
+    if (message?.command === 'revert' && onRevert) {
+      await onRevert();
+    }
+    if (message?.command === 'formula' && onViewFormula) {
+      await onViewFormula();
     }
   });
 }

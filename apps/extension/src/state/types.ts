@@ -27,6 +27,8 @@ export type Session = {
   assignedThreadId?: string;
   assignedScore?: number;
   confidence?: number;
+  scoreGap?: number;
+  confidenceLabel?: 'low' | 'medium' | 'high';
   bestScore?: number;
   secondBestScore?: number;
   scoreFeatures?: {

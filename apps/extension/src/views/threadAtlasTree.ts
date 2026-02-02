@@ -142,10 +142,14 @@ function formatThreadDescription(thread: Thread) {
 }
 
 function formatSessionDescription(session: Session) {
-  return `${new Date(session.lastEventAt).toLocaleString()} • ${shorten(
+  const base = `${new Date(session.lastEventAt).toLocaleString()} • ${shorten(
     session.summary,
     80,
   )}`;
+  if (session.confidenceLabel === 'low') {
+    return `${base} • Multiple possible threads`;
+  }
+  return base;
 }
 
 export class ThreadAtlasTreeProvider
@@ -279,6 +283,8 @@ export class ThreadAtlasTreeProvider
       `Best Score: ${session.bestScore ?? 'n/a'}`,
       `Second Best: ${session.secondBestScore ?? 'n/a'}`,
       `Assigned Score: ${session.assignedScore ?? 'n/a'}`,
+      `Score Gap: ${session.scoreGap ?? 'n/a'}`,
+      `Confidence: ${session.confidenceLabel ?? 'n/a'}`,
       `Summary: ${session.summary}`,
       `Touched Files: ${session.touchedFiles.join(', ') || 'none'}`,
     ];

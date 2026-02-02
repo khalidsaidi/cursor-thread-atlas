@@ -8,10 +8,11 @@ import {
   uninstallHooks,
 } from './hooks/installer';
 import type { Session, Thread } from './state/types';
+import type { NormalizedHookEvent } from './state/hookTypes';
 import { AtlasStateManager } from './state/atlasState';
 import { ThreadAtlasTreeProvider } from './views/threadAtlasTree';
 import { buildResumeText, openThreadDetailPanel } from './views/threadDetailPanel';
-import { trainGpModel } from './gp/learnThreading';
+import { getTrainingStats, trainGpModel } from './gp/learnThreading';
 import type { GpModel, ThreadingMode } from './gp/types';
 import { evaluateProgram, type FeatureVector } from './gp/engine';
 
@@ -61,6 +62,10 @@ type BaselineConfig = {
   version: number;
   threshold: number;
   weights: FeatureVector;
+  linkGate: {
+    minTextSim: number;
+    minFileOverlap: number;
+  };
 };
 
 const DEFAULT_BASELINE_CONFIG: BaselineConfig = {
@@ -77,6 +82,10 @@ const DEFAULT_BASELINE_CONFIG: BaselineConfig = {
     threadSizeLog: 0,
     continuation: 0,
   },
+  linkGate: {
+    minTextSim: 0.35,
+    minFileOverlap: 0.1,
+  },
 };
 
 async function loadBaselineConfig(dataDir: string): Promise<BaselineConfig> {
@@ -90,8 +99,11 @@ async function loadBaselineConfig(dataDir: string): Promise<BaselineConfig> {
     return {
       version: typeof parsed.version === 'number' ? parsed.version : 1,
       threshold:
-        typeof parsed.threshold === 'number' ? parsed.threshold : DEFAULT_BASELINE_CONFIG.threshold,
+        typeof parsed.threshold === 'number'
+          ? parsed.threshold
+          : DEFAULT_BASELINE_CONFIG.threshold,
       weights: { ...DEFAULT_BASELINE_CONFIG.weights, ...parsed.weights },
+      linkGate: { ...DEFAULT_BASELINE_CONFIG.linkGate, ...(parsed.linkGate ?? {}) },
     };
   } catch {
     return DEFAULT_BASELINE_CONFIG;
@@ -180,6 +192,49 @@ async function readScoreDebugEntry(
   return null;
 }
 
+async function readAllEvents(dataDir: string): Promise<NormalizedHookEvent[]> {
+  const threadsDir = path.join(dataDir, 'threads');
+  try {
+    const entries = await fs.readdir(threadsDir, { withFileTypes: true });
+    const events: NormalizedHookEvent[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) {
+        continue;
+      }
+      const eventsPath = path.join(threadsDir, entry.name, 'events.jsonl');
+      try {
+        const raw = await fs.readFile(eventsPath, 'utf8');
+        const lines = raw.split('\n').filter((line) => line.trim().length > 0);
+        for (const line of lines) {
+          try {
+            const parsed = JSON.parse(line) as NormalizedHookEvent;
+            events.push(parsed);
+          } catch {
+            continue;
+          }
+        }
+      } catch {
+        continue;
+      }
+    }
+    return events;
+  } catch {
+    return [];
+  }
+}
+
+function summarizeHookStatus(
+  hooksRoot: Record<string, unknown>,
+  runnerCommand: string,
+) {
+  const status: Record<string, boolean> = {};
+  for (const eventName of HOOK_EVENTS) {
+    const commands = extractCommands(hooksRoot[eventName]);
+    status[eventName] = commands.includes(runnerCommand);
+  }
+  return status;
+}
+
 function extractCommands(value: unknown): string[] {
   if (typeof value === 'string') {
     return [value];
@@ -212,7 +267,11 @@ async function areHooksInstalled(hooksPath: string, runnerCommand: string) {
   );
 }
 
-type SimScenario = 'default' | 'cross-repo-auth';
+type SimScenario =
+  | 'default'
+  | 'cross-repo-auth'
+  | 'cross-repo-unrelated'
+  | 'same-repo-two-topics';
 
 async function appendSimulatedEvents(
   globalStoragePath: string,
@@ -318,6 +377,77 @@ async function writeSimulatedEvents(
         globalStoragePath,
         conversationId,
         scenarioItem.root,
+        scenarioItem.prompt,
+        scenarioItem.response,
+        scenarioItem.file,
+      );
+    }
+    return conversationIds;
+  }
+
+  if (scenario === 'cross-repo-unrelated') {
+    const scenarios = [
+      {
+        root: '/repo-auth',
+        prompt: 'Auth: refresh token bug investigation.',
+        response: 'Investigate auth refresh token bug in login flow.',
+        file: '/repo-auth/src/auth/refresh.ts',
+      },
+      {
+        root: '/repo-ui',
+        prompt: 'UI: update landing page typography and layout.',
+        response: 'Adjust hero typography and spacing for the landing page.',
+        file: '/repo-ui/src/components/Hero.tsx',
+      },
+      {
+        root: '/repo-infra',
+        prompt: 'Infra: tighten CI pipeline caching for build artifacts.',
+        response: 'Tune CI caching and artifact retention policies.',
+        file: '/repo-infra/ci/cache.yaml',
+      },
+    ];
+    const conversationIds: string[] = [];
+    for (const scenarioItem of scenarios) {
+      const conversationId = `sim-${scenario}-${Date.now()}-${Math.floor(
+        Math.random() * 1000,
+      )}`;
+      conversationIds.push(conversationId);
+      await appendSimulatedEvents(
+        globalStoragePath,
+        conversationId,
+        scenarioItem.root,
+        scenarioItem.prompt,
+        scenarioItem.response,
+        scenarioItem.file,
+      );
+    }
+    return conversationIds;
+  }
+
+  if (scenario === 'same-repo-two-topics') {
+    const root = '/repo-shared';
+    const scenarios = [
+      {
+        prompt: 'Topic A: authentication refresh edge cases.',
+        response: 'Review auth refresh edge cases and retry logic.',
+        file: '/repo-shared/src/auth/refresh.ts',
+      },
+      {
+        prompt: 'Topic B: UI redesign for settings panel.',
+        response: 'Draft redesign for settings panel layout and spacing.',
+        file: '/repo-shared/src/ui/SettingsPanel.tsx',
+      },
+    ];
+    const conversationIds: string[] = [];
+    for (const scenarioItem of scenarios) {
+      const conversationId = `sim-${scenario}-${Date.now()}-${Math.floor(
+        Math.random() * 1000,
+      )}`;
+      conversationIds.push(conversationId);
+      await appendSimulatedEvents(
+        globalStoragePath,
+        conversationId,
+        root,
         scenarioItem.prompt,
         scenarioItem.response,
         scenarioItem.file,
@@ -594,6 +724,16 @@ export async function activate(context: vscode.ExtensionContext) {
               description: 'Three repos, one auth reliability topic',
               scenario: 'cross-repo-auth',
             },
+            {
+              label: 'Cross-repo unrelated',
+              description: 'Three repos, unrelated topics (should not merge)',
+              scenario: 'cross-repo-unrelated',
+            },
+            {
+              label: 'Same repo, two topics',
+              description: 'Two unrelated topics in the same repo',
+              scenario: 'same-repo-two-topics',
+            },
           ],
           { placeHolder: 'Select a simulation scenario' },
         );
@@ -616,7 +756,7 @@ export async function activate(context: vscode.ExtensionContext) {
   const improveThreadingCommand = vscode.commands.registerCommand(
     'threadAtlas.improveThreading',
     async () => {
-      const model = await vscode.window.withProgress(
+      const result = await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
           title: 'Thread Atlas: Learning threading model',
@@ -630,21 +770,23 @@ export async function activate(context: vscode.ExtensionContext) {
             maxNodes: 60,
             seed: 42,
             minExamples: 25,
+            minMoveActions: 25,
+            minPairwise: 200,
             holdoutFraction: 0.2,
             acceptanceMargin: 0.02,
           }),
       );
 
-      if (!model) {
+      if (!result.model) {
         vscode.window.showWarningMessage(
-          'Thread Atlas: Not enough training examples yet (need at least 25).',
+          `Thread Atlas: ${result.reason ?? 'Training not ready yet.'}`,
         );
         return;
       }
 
-      learnedModel = model;
-      if (model.metrics.accepted) {
-        stateManager.setLearnedScorer(buildLearnedScorer(model));
+      learnedModel = result.model;
+      if (result.model.metrics.accepted) {
+        stateManager.setLearnedScorer(buildLearnedScorer(result.model));
         const mode = vscode.workspace
           .getConfiguration('threadAtlas')
           .get<ThreadingMode>('threading.mode', 'baseline');
@@ -655,10 +797,146 @@ export async function activate(context: vscode.ExtensionContext) {
 
       vscode.window.showInformationMessage(
         `Thread Atlas: Learned model ${
-          model.metrics.accepted ? 'accepted' : 'saved (not better than baseline)'
-        }. Holdout: ${model.metrics.holdoutAccuracy.toFixed(
+          result.model.metrics.accepted
+            ? 'accepted'
+            : 'saved (not better than baseline)'
+        }. Holdout: ${result.model.metrics.holdoutAccuracy.toFixed(
           2,
-        )}, baseline: ${model.metrics.baselineAccuracy.toFixed(2)}.`,
+        )}, baseline: ${result.model.metrics.baselineAccuracy.toFixed(2)}.`,
+      );
+    },
+  );
+
+  const revertThreadingCommand = vscode.commands.registerCommand(
+    'threadAtlas.revertToBaseline',
+    async () => {
+      await vscode.workspace
+        .getConfiguration('threadAtlas')
+        .update('threading.mode', 'baseline', vscode.ConfigurationTarget.Global);
+      stateManager.setThreadingMode('baseline');
+      vscode.window.showInformationMessage(
+        'Thread Atlas: Reverted to baseline threading.',
+      );
+      await refreshState();
+    },
+  );
+
+  const viewLearnedFormulaCommand = vscode.commands.registerCommand(
+    'threadAtlas.viewLearnedFormula',
+    async () => {
+      if (!learnedModel) {
+        vscode.window.showInformationMessage(
+          'Thread Atlas: No learned model found.',
+        );
+        return;
+      }
+      outputChannel.clear();
+      outputChannel.appendLine('Learned Threading Formula');
+      outputChannel.appendLine(`Trained At: ${learnedModel.trainedAt}`);
+      outputChannel.appendLine(`Accepted: ${learnedModel.metrics.accepted}`);
+      outputChannel.appendLine(`Holdout: ${learnedModel.metrics.holdoutAccuracy.toFixed(2)}`);
+      outputChannel.appendLine(`Baseline: ${learnedModel.metrics.baselineAccuracy.toFixed(2)}`);
+      outputChannel.appendLine(`Expression: ${learnedModel.expression}`);
+      outputChannel.show(true);
+      await vscode.env.clipboard.writeText(learnedModel.expression);
+      vscode.window.showInformationMessage(
+        'Thread Atlas: Learned formula copied to clipboard.',
+      );
+    },
+  );
+
+  const diagnosticReportCommand = vscode.commands.registerCommand(
+    'threadAtlas.diagnosticReport',
+    async () => {
+      const hooksConfig = await readHooksConfig(hooksPath);
+      const hookStatus = summarizeHookStatus(hooksConfig.hooksRoot, runnerCommand);
+      const events = await readAllEvents(context.globalStorageUri.fsPath);
+      const lastEventTs = events
+        .map((event) => event.ts)
+        .filter((ts): ts is string => Boolean(ts))
+        .sort()
+        .pop();
+
+      const sessionsCount = stateManager.getSessions().length;
+      const threadsCount = stateManager.getThreads().length;
+      const baselineConfig = await loadBaselineConfig(
+        context.globalStorageUri.fsPath,
+      );
+      const trainingStats = await getTrainingStats(
+        context.globalStorageUri.fsPath,
+      );
+      const mode = vscode.workspace
+        .getConfiguration('threadAtlas')
+        .get<ThreadingMode>('threading.mode', 'baseline');
+      const learnedEnabled =
+        mode === 'learned' && Boolean(learnedModel?.metrics.accepted);
+
+      const lines = [
+        'Thread Atlas Diagnostic Report',
+        `Timestamp: ${new Date().toISOString()}`,
+        '',
+        `Platform: ${process.platform} ${process.arch}`,
+        `Hooks path: ${hooksPath}`,
+        `Runner command: ${runnerCommand}`,
+        `Hooks installed: ${Object.values(hookStatus).every(Boolean)}`,
+        ...Object.entries(hookStatus).map(
+          ([eventName, installed]) => `  - ${eventName}: ${installed ? 'OK' : 'missing'}`,
+        ),
+        '',
+        `Events captured: ${events.length}`,
+        `Last event timestamp: ${lastEventTs ?? 'n/a'}`,
+        `Sessions: ${sessionsCount}`,
+        `Threads: ${threadsCount}`,
+        '',
+        `Baseline version: ${baselineConfig.version}`,
+        `Baseline threshold: ${baselineConfig.threshold}`,
+        `Baseline weights: ${JSON.stringify(baselineConfig.weights)}`,
+        `Link gate: ${JSON.stringify(baselineConfig.linkGate)}`,
+        '',
+        `Threading mode: ${mode}`,
+        `Learned enabled: ${learnedEnabled}`,
+        `Training actions (move_session): ${trainingStats.moveActions}`,
+        `Training examples: ${trainingStats.examples}`,
+        `Pairwise examples: ${trainingStats.pairwise}`,
+        learnedModel
+          ? `Learned trainedAt: ${learnedModel.trainedAt}`
+          : 'Learned trainedAt: n/a',
+        learnedModel
+          ? `Holdout accuracy: ${learnedModel.metrics.holdoutAccuracy}`
+          : 'Holdout accuracy: n/a',
+        learnedModel
+          ? `Baseline accuracy: ${learnedModel.metrics.baselineAccuracy}`
+          : 'Baseline accuracy: n/a',
+        learnedModel
+          ? `Margin: ${learnedModel.metrics.margin}`
+          : 'Margin: n/a',
+        learnedModel
+          ? `Training examples count: ${
+              learnedModel.metrics.trainingExamplesCount ?? 'n/a'
+            }`
+          : 'Training examples count: n/a',
+        learnedModel
+          ? `Holdout examples count: ${
+              learnedModel.metrics.holdoutExamplesCount ?? 'n/a'
+            }`
+          : 'Holdout examples count: n/a',
+        learnedModel
+          ? `Pairwise train/holdout: ${
+              learnedModel.metrics.pairwiseCountTrain ?? 'n/a'
+            }/${learnedModel.metrics.pairwiseCountHoldout ?? 'n/a'}`
+          : 'Pairwise train/holdout: n/a',
+        learnedModel
+          ? `Runtime (ms): ${learnedModel.metrics.runtimeMs ?? 'n/a'}`
+          : 'Runtime (ms): n/a',
+      ];
+
+      const report = lines.join('\n');
+      outputChannel.clear();
+      outputChannel.appendLine(report);
+      outputChannel.show(true);
+      await vscode.env.clipboard.writeText(report);
+      vscode.window.showInformationMessage(
+        'Thread Atlas diagnostic report copied to clipboard.',
       );
     },
   );
@@ -674,6 +952,28 @@ export async function activate(context: vscode.ExtensionContext) {
         return;
       }
       const sessions = stateManager.getSessionsForThread(thread.threadId);
+      const trainingStats = await getTrainingStats(
+        context.globalStorageUri.fsPath,
+      );
+      const mode = vscode.workspace
+        .getConfiguration('threadAtlas')
+        .get<ThreadingMode>('threading.mode', 'baseline');
+      const modelStatus = {
+        mode,
+        learned: learnedModel
+          ? {
+              accepted: learnedModel.metrics.accepted,
+              trainedAt: learnedModel.trainedAt,
+              holdoutAccuracy: learnedModel.metrics.holdoutAccuracy,
+              baselineAccuracy: learnedModel.metrics.baselineAccuracy,
+              trainingExamplesCount:
+                learnedModel.metrics.trainingExamplesCount ?? trainingStats.examples,
+              pairwiseExamplesCount:
+                learnedModel.metrics.pairwiseCountTrain ?? trainingStats.pairwise,
+            }
+          : undefined,
+      };
+
       await openThreadDetailPanel(thread, sessions, async (text) => {
         await vscode.env.clipboard.writeText(text);
         vscode.window.showInformationMessage(
@@ -684,7 +984,13 @@ export async function activate(context: vscode.ExtensionContext) {
           'threadAtlas.explainThread',
           thread.threadId,
         );
-      });
+      }, async () => {
+        await vscode.commands.executeCommand('threadAtlas.improveThreading');
+      }, async () => {
+        await vscode.commands.executeCommand('threadAtlas.revertToBaseline');
+      }, async () => {
+        await vscode.commands.executeCommand('threadAtlas.viewLearnedFormula');
+      }, modelStatus);
     },
   );
 
@@ -964,6 +1270,9 @@ export async function activate(context: vscode.ExtensionContext) {
     refreshCommand,
     simulateCommand,
     improveThreadingCommand,
+    revertThreadingCommand,
+    viewLearnedFormulaCommand,
+    diagnosticReportCommand,
     openThreadDetailsCommand,
     explainThreadCommand,
     openSessionDetailsCommand,
