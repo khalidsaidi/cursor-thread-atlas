@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
-  "status": "wsl-hook-proxy",
-  "notes": "Use WSL proxy command when installing Windows hooks from WSL; WSL-aware Windows hooks detection in place.",
+  "status": "wsl-detection",
+  "notes": "Detect WSL via env/os release so Windows hooks paths are always included; WSL proxy command installs correctly.",
   "updatedAt": "2026-02-02"
 }

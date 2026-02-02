@@ -293,7 +293,11 @@ async function getWindowsHooksTargetsFromWsl(): Promise<string[]> {
     return [];
   }
   const remoteName = vscode.env.remoteName ?? '';
-  if (!remoteName.startsWith('wsl')) {
+  const isWslEnv =
+    remoteName.startsWith('wsl') ||
+    Boolean(process.env.WSL_DISTRO_NAME) ||
+    os.release().toLowerCase().includes('microsoft');
+  if (!isWslEnv) {
     return [];
   }
 
@@ -1040,7 +1044,10 @@ export async function activate(context: vscode.ExtensionContext) {
     runnerPath,
     context.globalStorageUri.fsPath,
   );
-  const isWslRemote = (vscode.env.remoteName ?? '').startsWith('wsl');
+  const isWslRemote =
+    (vscode.env.remoteName ?? '').startsWith('wsl') ||
+    Boolean(process.env.WSL_DISTRO_NAME) ||
+    os.release().toLowerCase().includes('microsoft');
   const wslRunnerCommand = isWslRemote
     ? buildWslRunnerCommand(
         process.execPath,

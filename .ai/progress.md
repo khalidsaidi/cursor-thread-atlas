@@ -32,3 +32,4 @@
 - 2026-02-02: Added force hook test command and CLI script for headless ingestion validation.
 - 2026-02-02: Added WSL-aware Windows hooks path detection for Cursor user config.
 - 2026-02-02: Use WSL proxy command when installing Windows hooks from WSL.
+- 2026-02-02: Detect WSL via env/os release to always include Windows hooks paths.
