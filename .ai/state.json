@@ -2,6 +2,6 @@
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
   "status": "gp-governance-hardening",
-  "notes": "Self-check now writes internal events only, diagnostics redact tokens, and candidate model controls expanded.",
+  "notes": "Configurable redaction settings now apply to ingestion and diagnostics; self-check events isolated.",
   "updatedAt": "2026-02-02"
 }
