@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
   "phase": "Phase 2",
-  "status": "extension-scaffolded",
-  "notes": "Generator-based extension scaffolded in apps/extension; build script verified; ready for hook ingestion work.",
-  "updatedAt": "2026-02-01"
+  "status": "dashboard-scaffolded",
+  "notes": "Dashboard scaffolded with Vite, Tailwind, shadcn, and baseline routes; build verified. .cursor ignored.",
+  "updatedAt": "2026-02-02"
 }
