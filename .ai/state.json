@@ -2,6 +2,6 @@
   "project": "cursor-thread-atlas",
   "phase": "Phase 3",
   "status": "threads-mvp-acceptance",
-  "notes": "Baseline threading now configurable with score debug + training outputs; cross-repo simulation scenario added.",
+  "notes": "Baseline threading configurable with score debug + training outputs; cross-repo simulation scenario + acceptance test passing.",
   "updatedAt": "2026-02-02"
 }
