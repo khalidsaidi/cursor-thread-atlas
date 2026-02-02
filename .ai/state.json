@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
-  "status": "gp-learning-initial",
-  "notes": "GP engine + learned threading command scaffolded; threading mode setting and explainability hook added.",
+  "status": "gp-governance-hardening",
+  "notes": "Diagnostic report, link-gate guardrails, negative tests, and GP governance checks implemented.",
   "updatedAt": "2026-02-02"
 }
