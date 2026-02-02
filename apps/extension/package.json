@@ -50,6 +50,7 @@
     "onCommand:threadAtlas.selfCheck",
     "onCommand:threadAtlas.diagnosticReport",
     "onCommand:threadAtlas.forceHookTest",
+    "onCommand:threadAtlas.installDebugHooks",
     "onCommand:threadAtlas.cleanUninstall"
   ],
   "main": "./dist/extension.js",
@@ -203,6 +204,10 @@
       {
         "command": "threadAtlas.forceHookTest",
         "title": "Thread Atlas: Force Hook Test (Simulate Hooks)"
+      },
+      {
+        "command": "threadAtlas.installDebugHooks",
+        "title": "Thread Atlas: Install Debug Hooks (Echo)"
       },
       {
         "command": "threadAtlas.cleanUninstall",

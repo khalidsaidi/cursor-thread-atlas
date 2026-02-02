@@ -1455,6 +1455,72 @@ export async function activate(context: vscode.ExtensionContext) {
     },
   );
 
+  const installDebugHooksCommand = vscode.commands.registerCommand(
+    'threadAtlas.installDebugHooks',
+    async () => {
+      const debugCommandWin =
+        'cmd /c "echo ThreadAtlasHook>> %TEMP%\\\\thread-atlas-hook.log"';
+      try {
+        hooksTargets = await resolveHooksTargets();
+        hooksPath = hooksTargets.primary;
+        try {
+          extraHooksTargets = await getWindowsHooksTargetsFromWsl();
+        } catch {
+          extraHooksTargets = [];
+        }
+        const workspaceTargets = getWorkspaceHooksPaths();
+        const targets = Array.from(
+          new Set([...hooksTargets.targets, ...extraHooksTargets, ...workspaceTargets]),
+        );
+        const installedPaths: string[] = [];
+        for (const target of targets) {
+          const existingConfig = await readHooksConfig(target);
+          if (existingConfig.error === 'invalid_json') {
+            const choice = await vscode.window.showWarningMessage(
+              `Thread Atlas: hooks.json invalid at ${target}. Backup & replace?`,
+              'Backup & Replace',
+              'Skip',
+            );
+            if (choice !== 'Backup & Replace') {
+              continue;
+            }
+            await backupHooksFile(target);
+          }
+          const expectedCommand = extraHooksTargets.includes(target)
+            ? debugCommandWin
+            : runnerCommand;
+          await installHooks({
+            hooksPath: target,
+            dataDir: context.globalStorageUri.fsPath,
+            runnerCommand: expectedCommand,
+          });
+          installedPaths.push(target);
+        }
+
+        if (installedPaths.length === 0) {
+          throw new Error('No hooks.json targets were updated.');
+        }
+
+        setupRecord.restartRequired = true;
+        setupRecord.lastInstallAt = new Date().toISOString();
+        setupRecord.installActivationId = activationId;
+        setupRecord.lastError = undefined;
+        setupRecord.hookPaths = installedPaths;
+        await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
+        await refreshStatus();
+        treeProvider.refresh();
+        vscode.window.showInformationMessage(
+          'Thread Atlas debug hooks installed. Restart Cursor to test.',
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        setupRecord.lastError = message;
+        await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
+        vscode.window.showErrorMessage(`Failed to install debug hooks: ${message}`);
+      }
+    },
+  );
+
   const cleanUninstallCommand = vscode.commands.registerCommand(
     'threadAtlas.cleanUninstall',
     async () => {
@@ -2572,6 +2638,7 @@ export async function activate(context: vscode.ExtensionContext) {
     helloCommand,
     installCommand,
     uninstallCommand,
+    installDebugHooksCommand,
     cleanUninstallCommand,
     openAuditLogCommand,
     openThreadsCommand,

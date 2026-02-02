@@ -351,6 +351,14 @@ export class ThreadAtlasTreeProvider
             command: 'threadAtlas.forceHookTest',
           },
         }),
+        new AtlasNode('Install Debug Hooks (Echo)', 'setup', {
+          description: 'Writes a Windows hook log on event',
+          icon: new vscode.ThemeIcon('beaker'),
+          command: {
+            title: 'Install Debug Hooks',
+            command: 'threadAtlas.installDebugHooks',
+          },
+        }),
         new AtlasNode('Command Palette: Thread Atlas', 'setup', {
           description: 'View all Thread Atlas commands',
           icon: new vscode.ThemeIcon('search'),

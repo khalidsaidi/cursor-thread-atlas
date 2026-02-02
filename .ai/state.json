@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
-  "status": "hook-exec-log",
-  "notes": "Add Windows hook execution log and report presence in diagnostics.",
+  "status": "debug-hooks",
+  "notes": "Add debug hooks install command to validate Windows hook firing.",
   "updatedAt": "2026-02-02"
 }
