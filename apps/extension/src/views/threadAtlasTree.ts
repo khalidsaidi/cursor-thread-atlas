@@ -340,6 +340,14 @@ export class ThreadAtlasTreeProvider
             command: 'threadAtlas.uninstallHooks',
           },
         }),
+        new AtlasNode('Clean Uninstall (Remove Hooks + Data)', 'setup', {
+          description: 'Deletes local Thread Atlas data',
+          icon: new vscode.ThemeIcon('trash'),
+          command: {
+            title: 'Clean Uninstall',
+            command: 'threadAtlas.cleanUninstall',
+          },
+        }),
       ];
     }
 

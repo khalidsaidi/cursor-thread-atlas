@@ -226,6 +226,27 @@ async function backupHooksFile(hooksPath: string): Promise<string | null> {
   }
 }
 
+async function deleteStorageContents(storageUri: vscode.Uri): Promise<void> {
+  const targets = ['threads', 'state', 'model', 'training', 'bin'];
+  for (const dir of targets) {
+    const uri = vscode.Uri.joinPath(storageUri, dir);
+    try {
+      await vscode.workspace.fs.delete(uri, { recursive: true, useTrash: false });
+    } catch {
+      // ignore missing directories
+    }
+  }
+  const files = ['hook-chains.json'];
+  for (const file of files) {
+    const uri = vscode.Uri.joinPath(storageUri, file);
+    try {
+      await vscode.workspace.fs.delete(uri, { recursive: false, useTrash: false });
+    } catch {
+      // ignore missing files
+    }
+  }
+}
+
 function buildLearnedScorer(model: GpModel) {
   return (features: FeatureVector) => {
     const score = evaluateProgram(model.program, features);
@@ -1187,6 +1208,50 @@ export async function activate(context: vscode.ExtensionContext) {
       } catch (error) {
         vscode.window.showErrorMessage(
           `Failed to uninstall hooks: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    },
+  );
+
+  const cleanUninstallCommand = vscode.commands.registerCommand(
+    'threadAtlas.cleanUninstall',
+    async () => {
+      const choice = await vscode.window.showWarningMessage(
+        'This will remove Thread Atlas hooks and delete all local Thread Atlas data. Continue?',
+        'Remove Everything',
+        'Cancel',
+      );
+      if (choice !== 'Remove Everything') {
+        return;
+      }
+      try {
+        const workspaceTargets = getWorkspaceHooksPaths();
+        const targets = setupRecord.hookPaths ?? Array.from(
+          new Set([...hooksTargets.targets, ...workspaceTargets]),
+        );
+        for (const target of targets) {
+          await uninstallHooks({
+            hooksPath: target,
+            dataDir: context.globalStorageUri.fsPath,
+            runnerCommand,
+          });
+        }
+        await deleteStorageContents(context.globalStorageUri);
+        setupRecord.restartRequired = false;
+        setupRecord.installActivationId = undefined;
+        setupRecord.lastError = undefined;
+        setupRecord.hookPaths = [];
+        await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
+        statusBarItem.hide();
+        treeProvider.refresh();
+        vscode.window.showInformationMessage(
+          'Thread Atlas data removed. Please reload the window to complete uninstall.',
+        );
+      } catch (error) {
+        vscode.window.showErrorMessage(
+          `Failed to clean uninstall: ${
             error instanceof Error ? error.message : String(error)
           }`,
         );
@@ -2204,6 +2269,7 @@ export async function activate(context: vscode.ExtensionContext) {
     helloCommand,
     installCommand,
     uninstallCommand,
+    cleanUninstallCommand,
     openAuditLogCommand,
     openThreadsCommand,
     refreshCommand,

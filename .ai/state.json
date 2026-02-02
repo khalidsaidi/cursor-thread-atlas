@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
-  "status": "hook-runner-fix",
-  "notes": "Fixed packaged hook runner double-shebang crash; hooks installation targets all detected Cursor user paths.",
+  "status": "uninstall-hardening",
+  "notes": "Added clean uninstall command to remove hooks + local data; fixed hook runner double-shebang crash.",
   "updatedAt": "2026-02-02"
 }

@@ -48,7 +48,8 @@
     "onCommand:threadAtlas.activateCandidateModel",
     "onCommand:threadAtlas.discardCandidateModel",
     "onCommand:threadAtlas.selfCheck",
-    "onCommand:threadAtlas.diagnosticReport"
+    "onCommand:threadAtlas.diagnosticReport",
+    "onCommand:threadAtlas.cleanUninstall"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -197,6 +198,10 @@
       {
         "command": "threadAtlas.diagnosticReport",
         "title": "Thread Atlas: Diagnostic Report"
+      },
+      {
+        "command": "threadAtlas.cleanUninstall",
+        "title": "Thread Atlas: Clean Uninstall (Remove Hooks + Data)"
       }
     ],
     "menus": {
