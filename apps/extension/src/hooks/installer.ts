@@ -43,8 +43,55 @@ export type HooksConfigFile = {
   hooks: Record<string, HookItem[] | (HookItem | string)[]>;
 };
 
-export function getDefaultHooksPath() {
-  return path.join(os.homedir(), '.cursor', 'hooks.json');
+function getCandidateHooksPaths(): string[] {
+  const home = os.homedir();
+  const candidates: string[] = [];
+
+  // Cursor server (Linux) user data dir
+  candidates.push(path.join(home, '.cursor-server', 'data', 'User', 'hooks.json'));
+
+  // Cursor desktop (Linux/others) user data dir
+  candidates.push(path.join(home, '.config', 'Cursor', 'User', 'hooks.json'));
+
+  // macOS
+  candidates.push(
+    path.join(home, 'Library', 'Application Support', 'Cursor', 'User', 'hooks.json'),
+  );
+
+  // Windows
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  candidates.push(path.join(appData, 'Cursor', 'User', 'hooks.json'));
+
+  // Legacy global path
+  candidates.push(path.join(home, '.cursor', 'hooks.json'));
+
+  return candidates;
+}
+
+export async function getDefaultHooksPath() {
+  const candidates = getCandidateHooksPaths();
+  for (const candidate of candidates) {
+    try {
+      await fs.stat(candidate);
+      return candidate;
+    } catch {
+      continue;
+    }
+  }
+
+  // Prefer Cursor server user dir if it exists
+  const cursorServerDir = path.join(
+    os.homedir(),
+    '.cursor-server',
+    'data',
+    'User',
+  );
+  try {
+    await fs.stat(cursorServerDir);
+    return path.join(cursorServerDir, 'hooks.json');
+  } catch {
+    return candidates[candidates.length - 1];
+  }
 }
 
 function normalizeHookItem(value: unknown): HookItem | string | null {
@@ -173,7 +220,7 @@ function addChainEntries(
 }
 
 export async function installHooks(options: HookInstallOptions) {
-  const hooksPath = options.hooksPath ?? getDefaultHooksPath();
+  const hooksPath = options.hooksPath ?? (await getDefaultHooksPath());
   const { config } = await loadHooksFile(hooksPath);
   const chains = await loadHookChains(options.dataDir);
   chains.enabled = true;
@@ -197,7 +244,7 @@ export async function installHooks(options: HookInstallOptions) {
 }
 
 export async function uninstallHooks(options: HookUninstallOptions) {
-  const hooksPath = options.hooksPath ?? getDefaultHooksPath();
+  const hooksPath = options.hooksPath ?? (await getDefaultHooksPath());
   const { config } = await loadHooksFile(hooksPath);
   const chains = await loadHookChains(options.dataDir);
 

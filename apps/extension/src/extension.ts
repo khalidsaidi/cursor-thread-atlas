@@ -493,6 +493,26 @@ function summarizeHookChains(
   return lines;
 }
 
+function getHooksLocationLabel(hooksPath: string): string {
+  const normalized = hooksPath.replace(/\\/g, '/');
+  if (normalized.includes('/.cursor-server/data/User/')) {
+    return 'global (cursor-server)';
+  }
+  if (normalized.includes('/.config/Cursor/User/')) {
+    return 'global (cursor user)';
+  }
+  if (normalized.includes('/Library/Application Support/Cursor/User/')) {
+    return 'global (cursor user)';
+  }
+  if (normalized.includes('/AppData/Roaming/Cursor/User/')) {
+    return 'global (cursor user)';
+  }
+  if (normalized.includes('/.cursor/')) {
+    return 'legacy (~/.cursor)';
+  }
+  return 'custom';
+}
+
 async function readScoreDebugEntry(
   dataDir: string,
   sessionId: string,
@@ -853,7 +873,7 @@ export async function activate(context: vscode.ExtensionContext) {
     runnerPath,
     context.globalStorageUri.fsPath,
   );
-  const hooksPath = getDefaultHooksPath();
+  const hooksPath = await getDefaultHooksPath();
 
   const outputChannel = vscode.window.createOutputChannel('Thread Atlas Audit');
   const treeProvider = new ThreadAtlasTreeProvider(
@@ -1521,10 +1541,7 @@ export async function activate(context: vscode.ExtensionContext) {
     async () => {
       const hooksConfig = await readHooksConfig(hooksPath);
       const hookStatus = summarizeHookStatus(hooksConfig.hooksRoot, runnerCommand);
-      const hooksLocation =
-        path.resolve(hooksPath) === path.resolve(getDefaultHooksPath())
-          ? 'global'
-          : 'project';
+      const hooksLocation = getHooksLocationLabel(hooksPath);
       const hookChainsPath = path.join(
         context.globalStorageUri.fsPath,
         'hook-chains.json',
