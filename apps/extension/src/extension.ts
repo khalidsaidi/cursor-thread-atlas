@@ -8,6 +8,7 @@ import {
   getDefaultHooksPath,
   installHooks,
   uninstallHooks,
+  resolveHooksTargets,
 } from './hooks/installer';
 import type { Session, Thread } from './state/types';
 import type { NormalizedHookEvent } from './state/hookTypes';
@@ -79,6 +80,7 @@ type SetupRecord = {
   restartRequired?: boolean;
   lastInstallAt?: string;
   installActivationId?: string;
+  hookPaths?: string[];
   lastError?: string;
 };
 
@@ -181,6 +183,9 @@ async function readSetupRecord(dataDir: string): Promise<SetupRecord> {
       restartRequired: parsed.restartRequired,
       lastInstallAt: parsed.lastInstallAt,
       installActivationId: parsed.installActivationId,
+      hookPaths: Array.isArray(parsed.hookPaths)
+        ? parsed.hookPaths.filter((item): item is string => typeof item === 'string')
+        : undefined,
       lastError: parsed.lastError,
     };
   } catch {
@@ -873,7 +878,8 @@ export async function activate(context: vscode.ExtensionContext) {
     runnerPath,
     context.globalStorageUri.fsPath,
   );
-  const hooksPath = await getDefaultHooksPath();
+  let hooksTargets = await resolveHooksTargets();
+  let hooksPath = hooksTargets.primary;
 
   const outputChannel = vscode.window.createOutputChannel('Thread Atlas Audit');
   const treeProvider = new ThreadAtlasTreeProvider(
@@ -910,24 +916,33 @@ export async function activate(context: vscode.ExtensionContext) {
       };
     }
 
-    const hooksConfig = await readHooksConfig(hooksPath);
-    if (hooksConfig.error === 'invalid_json') {
+    const hookConfigs = await Promise.all(
+      hooksTargets.targets.map(async (target) => ({
+        target,
+        config: await readHooksConfig(target),
+      })),
+    );
+    const invalidConfig = hookConfigs.find(
+      ({ config }) => config.error === 'invalid_json',
+    );
+    if (invalidConfig) {
       return {
         state: 'ERROR',
-        message: 'hooks.json is invalid JSON',
+        message: `hooks.json invalid at ${invalidConfig.target}`,
       };
     }
 
-    if (!hooksConfig.raw) {
-      return { state: 'NOT_ENABLED', message: 'Hooks not installed' };
-    }
+    const anyInstalled = hookConfigs.some(({ config }) => {
+      if (!config.raw) {
+        return false;
+      }
+      const hooksRoot = config.hooksRoot as Record<string, unknown>;
+      return HOOK_EVENTS.every((eventName) =>
+        extractCommands(hooksRoot[eventName]).includes(runnerCommand),
+      );
+    });
 
-    const hooksRoot = hooksConfig.hooksRoot as Record<string, unknown>;
-    const installed = HOOK_EVENTS.every((eventName) =>
-      extractCommands(hooksRoot[eventName]).includes(runnerCommand),
-    );
-
-    if (!installed) {
+    if (!anyInstalled) {
       return { state: 'NOT_ENABLED', message: 'Hooks not configured for Thread Atlas' };
     }
 
@@ -1076,15 +1091,41 @@ export async function activate(context: vscode.ExtensionContext) {
     'threadAtlas.installHooks',
     async () => {
       try {
-        await installHooks({
-          hooksPath,
-          dataDir: context.globalStorageUri.fsPath,
-          runnerCommand,
-        });
+        hooksTargets = await resolveHooksTargets();
+        hooksPath = hooksTargets.primary;
+        const targets = hooksTargets.targets;
+        const installedPaths: string[] = [];
+        for (const target of targets) {
+          const existingConfig = await readHooksConfig(target);
+          if (existingConfig.error === 'invalid_json') {
+            const choice = await vscode.window.showWarningMessage(
+              `Thread Atlas: hooks.json invalid at ${target}. Backup & replace?`,
+              'Backup & Replace',
+              'Skip',
+            );
+            if (choice !== 'Backup & Replace') {
+              continue;
+            }
+            await backupHooksFile(target);
+          }
+
+          await installHooks({
+            hooksPath: target,
+            dataDir: context.globalStorageUri.fsPath,
+            runnerCommand,
+          });
+          installedPaths.push(target);
+        }
+
+        if (installedPaths.length === 0) {
+          throw new Error('No hooks.json targets were updated.');
+        }
+
         setupRecord.restartRequired = true;
         setupRecord.lastInstallAt = new Date().toISOString();
         setupRecord.installActivationId = activationId;
         setupRecord.lastError = undefined;
+        setupRecord.hookPaths = installedPaths;
         await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
         await refreshStatus();
         treeProvider.refresh();
@@ -1092,47 +1133,9 @@ export async function activate(context: vscode.ExtensionContext) {
           'Thread Atlas hooks installed. Restart Cursor to activate.',
         );
       } catch (error) {
-        const message =
-          error instanceof Error ? error.message : String(error);
+        const message = error instanceof Error ? error.message : String(error);
         setupRecord.lastError = message;
         await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
-        if (message.includes('Unexpected token') || message.includes('JSON')) {
-          const choice = await vscode.window.showWarningMessage(
-            'Thread Atlas: hooks.json is invalid. Backup & replace it?',
-            'Backup & Replace',
-            'Cancel',
-          );
-          if (choice === 'Backup & Replace') {
-            await backupHooksFile(hooksPath);
-            try {
-              await installHooks({
-                hooksPath,
-                dataDir: context.globalStorageUri.fsPath,
-                runnerCommand,
-              });
-              setupRecord.restartRequired = true;
-              setupRecord.lastInstallAt = new Date().toISOString();
-              setupRecord.installActivationId = activationId;
-              setupRecord.lastError = undefined;
-              await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
-              await refreshStatus();
-              treeProvider.refresh();
-              vscode.window.showInformationMessage(
-                'Thread Atlas hooks installed. Restart Cursor to activate.',
-              );
-              return;
-            } catch (retryError) {
-              vscode.window.showErrorMessage(
-                `Failed to install hooks: ${
-                  retryError instanceof Error
-                    ? retryError.message
-                    : String(retryError)
-                }`,
-              );
-              return;
-            }
-          }
-        }
         vscode.window.showErrorMessage(`Failed to install hooks: ${message}`);
       }
     },
@@ -1142,14 +1145,18 @@ export async function activate(context: vscode.ExtensionContext) {
     'threadAtlas.uninstallHooks',
     async () => {
       try {
-        await uninstallHooks({
-          hooksPath,
-          dataDir: context.globalStorageUri.fsPath,
-          runnerCommand,
-        });
+        const targets = setupRecord.hookPaths ?? hooksTargets.targets;
+        for (const target of targets) {
+          await uninstallHooks({
+            hooksPath: target,
+            dataDir: context.globalStorageUri.fsPath,
+            runnerCommand,
+          });
+        }
         setupRecord.restartRequired = false;
         setupRecord.installActivationId = undefined;
         setupRecord.lastError = undefined;
+        setupRecord.hookPaths = [];
         await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
         await refreshStatus();
         treeProvider.refresh();
@@ -1582,6 +1589,9 @@ export async function activate(context: vscode.ExtensionContext) {
         replacements,
         redactionSettings,
       );
+      const hooksTargetsReport = hooksTargets.targets
+        .map((target) => `- ${target} (${getHooksLocationLabel(target)})`)
+        .join('\n');
       const buildInfo = await readBuildInfo(context);
       const extensionVersion =
         context.extension.packageJSON?.version ?? buildInfo.version ?? 'unknown';
@@ -1620,6 +1630,8 @@ export async function activate(context: vscode.ExtensionContext) {
         `Platform: ${process.platform} ${process.arch}`,
         `Hooks path: ${hooksPath}`,
         `Hooks location: ${hooksLocation}`,
+        'Hooks targets:',
+        hooksTargetsReport || 'n/a',
         `Hooks file present: ${hooksRaw ? 'yes' : 'no'}`,
         `Hook chains path: ${hookChainsPath}`,
         `Runner command: ${runnerCommand}`,

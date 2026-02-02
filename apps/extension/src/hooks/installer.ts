@@ -68,16 +68,16 @@ function getCandidateHooksPaths(): string[] {
   return candidates;
 }
 
-export async function getDefaultHooksPath() {
+export type HooksTargets = {
+  primary: string;
+  targets: string[];
+};
+
+export async function resolveHooksTargets(): Promise<HooksTargets> {
   const home = os.homedir();
   const cursorServerDir = path.join(home, '.cursor-server', 'data', 'User');
-  try {
-    await fs.stat(cursorServerDir);
-    return path.join(cursorServerDir, 'hooks.json');
-  } catch {
-    // ignore
-  }
-
+  const preferred: string[] = [];
+  preferred.push(path.join(cursorServerDir, 'hooks.json'));
   const cursorUserDirs = [
     path.join(home, '.config', 'Cursor', 'User'),
     path.join(home, 'Library', 'Application Support', 'Cursor', 'User'),
@@ -89,26 +89,40 @@ export async function getDefaultHooksPath() {
   ];
 
   for (const dir of cursorUserDirs) {
-    try {
-      await fs.stat(dir);
-      return path.join(dir, 'hooks.json');
-    } catch {
-      continue;
-    }
+    preferred.push(path.join(dir, 'hooks.json'));
   }
 
-  // Fall back to any existing hooks.json, otherwise legacy path
-  const candidates = getCandidateHooksPaths();
-  for (const candidate of candidates) {
+  preferred.push(path.join(home, '.cursor', 'hooks.json'));
+
+  const targets: string[] = [];
+  for (const candidate of preferred) {
     try {
       await fs.stat(candidate);
-      return candidate;
-    } catch {
+      targets.push(candidate);
       continue;
+    } catch {
+      // ignore
+    }
+
+    try {
+      await fs.stat(path.dirname(candidate));
+      targets.push(candidate);
+    } catch {
+      // ignore
     }
   }
 
-  return path.join(home, '.cursor', 'hooks.json');
+  const uniqueTargets = Array.from(new Set(targets));
+  if (uniqueTargets.length === 0) {
+    uniqueTargets.push(path.join(home, '.cursor', 'hooks.json'));
+  }
+
+  return { primary: uniqueTargets[0], targets: uniqueTargets };
+}
+
+export async function getDefaultHooksPath() {
+  const targets = await resolveHooksTargets();
+  return targets.primary;
 }
 
 function normalizeHookItem(value: unknown): HookItem | string | null {
