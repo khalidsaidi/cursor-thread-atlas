@@ -248,6 +248,94 @@ async function deleteStorageContents(storageUri: vscode.Uri): Promise<void> {
   }
 }
 
+async function runCommand(
+  command: string,
+  args: string[],
+): Promise<{ stdout: string; stderr: string; code: number | null }> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    proc.stdout.on('data', (chunk) => {
+      stdout += chunk.toString();
+    });
+    proc.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+    proc.on('error', reject);
+    proc.on('close', (code) => {
+      resolve({ stdout, stderr, code });
+    });
+  });
+}
+
+function winToWslPath(winPath: string): string | null {
+  const trimmed = winPath.trim();
+  const match = /^([A-Za-z]):\\\\(.*)$/.exec(trimmed);
+  if (!match) {
+    return null;
+  }
+  const drive = match[1].toLowerCase();
+  const rest = match[2].replace(/\\\\/g, '/');
+  return `/mnt/${drive}/${rest}`;
+}
+
+async function getWindowsHooksTargetsFromWsl(): Promise<string[]> {
+  if (process.platform !== 'linux') {
+    return [];
+  }
+  const remoteName = vscode.env.remoteName ?? '';
+  if (!remoteName.startsWith('wsl')) {
+    return [];
+  }
+
+  const candidates = [
+    '/mnt/c/Windows/System32/cmd.exe',
+    '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe',
+  ];
+  let cmdPath: string | null = null;
+  for (const candidate of candidates) {
+    try {
+      await fs.stat(candidate);
+      cmdPath = candidate;
+      break;
+    } catch {
+      // ignore
+    }
+  }
+  if (!cmdPath) {
+    return [];
+  }
+
+  let appDataWin = '';
+  if (cmdPath.endsWith('cmd.exe')) {
+    const result = await runCommand(cmdPath, ['/c', 'echo', '%APPDATA%']);
+    appDataWin = result.stdout.trim();
+  } else {
+    const result = await runCommand(cmdPath, ['-NoProfile', '-Command', '$env:APPDATA']);
+    appDataWin = result.stdout.trim();
+  }
+
+  const targets: string[] = [];
+  const appDataWsl = winToWslPath(appDataWin);
+  if (appDataWsl) {
+    targets.push(path.join(appDataWsl, 'Cursor', 'User', 'hooks.json'));
+  }
+
+  const programDataWsl = winToWslPath('C:\\\\ProgramData');
+  if (programDataWsl) {
+    const programDataHooks = path.join(programDataWsl, 'Cursor', 'hooks.json');
+    try {
+      await fs.stat(path.dirname(programDataHooks));
+      targets.push(programDataHooks);
+    } catch {
+      // ignore
+    }
+  }
+
+  return Array.from(new Set(targets));
+}
+
 async function runHookRunner(
   runnerCommand: string,
   payload: Record<string, unknown>,
@@ -946,6 +1034,12 @@ export async function activate(context: vscode.ExtensionContext) {
   );
   let hooksTargets = await resolveHooksTargets();
   let hooksPath = hooksTargets.primary;
+  let extraHooksTargets: string[] = [];
+  try {
+    extraHooksTargets = await getWindowsHooksTargetsFromWsl();
+  } catch {
+    extraHooksTargets = [];
+  }
 
   const outputChannel = vscode.window.createOutputChannel('Thread Atlas Audit');
   const treeProvider = new ThreadAtlasTreeProvider(
@@ -984,7 +1078,7 @@ export async function activate(context: vscode.ExtensionContext) {
 
     const workspaceTargets = getWorkspaceHooksPaths();
     const allTargets = Array.from(
-      new Set([...hooksTargets.targets, ...workspaceTargets]),
+      new Set([...hooksTargets.targets, ...extraHooksTargets, ...workspaceTargets]),
     );
     const hookConfigs = await Promise.all(
       allTargets.map(async (target) => ({
@@ -1163,9 +1257,14 @@ export async function activate(context: vscode.ExtensionContext) {
       try {
         hooksTargets = await resolveHooksTargets();
         hooksPath = hooksTargets.primary;
+        try {
+          extraHooksTargets = await getWindowsHooksTargetsFromWsl();
+        } catch {
+          extraHooksTargets = [];
+        }
         const workspaceTargets = getWorkspaceHooksPaths();
         const targets = Array.from(
-          new Set([...hooksTargets.targets, ...workspaceTargets]),
+          new Set([...hooksTargets.targets, ...extraHooksTargets, ...workspaceTargets]),
         );
         const installedPaths: string[] = [];
         for (const target of targets) {
@@ -1220,7 +1319,7 @@ export async function activate(context: vscode.ExtensionContext) {
       try {
         const workspaceTargets = getWorkspaceHooksPaths();
         const targets = setupRecord.hookPaths ?? Array.from(
-          new Set([...hooksTargets.targets, ...workspaceTargets]),
+          new Set([...hooksTargets.targets, ...extraHooksTargets, ...workspaceTargets]),
         );
         for (const target of targets) {
           await uninstallHooks({
@@ -1711,7 +1810,7 @@ export async function activate(context: vscode.ExtensionContext) {
       );
       const workspaceTargets = getWorkspaceHooksPaths();
       const hooksTargetsReport = Array.from(
-        new Set([...hooksTargets.targets, ...workspaceTargets]),
+        new Set([...hooksTargets.targets, ...extraHooksTargets, ...workspaceTargets]),
       )
         .map((target) => `- ${target} (${getHooksLocationLabel(target)})`)
         .join('\n');

@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
-  "status": "force-hook-test",
-  "notes": "Added force hook test command + CLI script to validate ingestion without Cursor hook triggers.",
+  "status": "wsl-hooks-paths",
+  "notes": "Added WSL-aware Windows hooks path detection; force hook test validates ingestion without Cursor hook triggers.",
   "updatedAt": "2026-02-02"
 }
