@@ -2,6 +2,6 @@
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
   "status": "gp-governance-hardening",
-  "notes": "Setup state machine + guided onboarding panel + setup verification actions added.",
+  "notes": "Setup state machine + onboarding panel + advanced command palette links added.",
   "updatedAt": "2026-02-02"
 }
