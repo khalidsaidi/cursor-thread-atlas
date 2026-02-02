@@ -324,6 +324,14 @@ export class ThreadAtlasTreeProvider
             command: 'threadAtlas.selfCheck',
           },
         }),
+        new AtlasNode('Command Palette: Thread Atlas', 'setup', {
+          description: 'View all Thread Atlas commands',
+          icon: new vscode.ThemeIcon('search'),
+          command: {
+            title: 'Show Command Palette',
+            command: 'workbench.action.showCommands',
+          },
+        }),
         new AtlasNode('Uninstall Hooks', 'setup', {
           description: 'Remove hooks from Cursor',
           icon: new vscode.ThemeIcon('trash'),
