@@ -9,3 +9,4 @@
 - 2026-02-02: Implemented core hook event normalization + sanitization and hooks runner CLI with JSONL logging + chaining.
 - 2026-02-02: Added extension hook installer/uninstaller with chain preservation, status bar, and runner deployment.
 - 2026-02-02: Added Thread Atlas TreeView with Threads + Audit Log roots and event detail output.
+- 2026-02-02: Implemented sessionization, baseline cross-project threading, thread detail panel, and manual thread controls with persisted state.

@@ -1,0 +1,849 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import type {
+  AtlasState,
+  Project,
+  Session,
+  Thread,
+  ThreadStatus,
+  UserAction,
+  UserActionType,
+} from './types';
+import { createEmptyPlan } from './types';
+import type { NormalizedHookEvent } from './hookTypes';
+
+const execFileAsync = promisify(execFile);
+
+const STATE_VERSION = 1;
+const MAX_RECENT_FILES = 40;
+const MAX_THREAD_SESSION_TEXT = 5;
+const NEW_THREAD_THRESHOLD = 0.42;
+const STOPWORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'this',
+  'that',
+  'from',
+  'your',
+  'you',
+  'are',
+  'was',
+  'were',
+  'have',
+  'has',
+  'had',
+  'but',
+  'not',
+  'into',
+  'its',
+  'it',
+  'our',
+  'out',
+  'about',
+  'across',
+  'after',
+  'before',
+  'over',
+  'under',
+  'use',
+  'using',
+  'can',
+  'will',
+  'should',
+  'would',
+  'could',
+  'then',
+  'than',
+  'when',
+  'what',
+  'which',
+  'who',
+  'why',
+  'how',
+  'their',
+  'them',
+  'they',
+  'there',
+]);
+
+type IndexState = {
+  version: number;
+  updatedAt: string;
+  activeThreadId?: string;
+  lastIngestedAt?: string;
+};
+
+type SessionDraft = {
+  sessionId: string;
+  conversationId: string;
+  startedAt: string;
+  lastEventAt: string;
+  promptTexts: string[];
+  responseTexts: string[];
+  touchedFiles: Set<string>;
+  workspaceRoots: Set<string>;
+  generationIds: Set<string>;
+};
+
+type ProjectInfo = {
+  projectId: string;
+  name: string;
+  root: string;
+  gitRemoteUrl?: string;
+};
+
+type ThreadScore = {
+  thread: Thread;
+  score: number;
+};
+
+type StateFiles = {
+  stateDir: string;
+  threadsPath: string;
+  sessionsPath: string;
+  projectsPath: string;
+  indexPath: string;
+  actionsPath: string;
+};
+
+function getStateFiles(dataDir: string): StateFiles {
+  const stateDir = path.join(dataDir, 'state');
+  return {
+    stateDir,
+    threadsPath: path.join(stateDir, 'threads.json'),
+    sessionsPath: path.join(stateDir, 'sessions.json'),
+    projectsPath: path.join(stateDir, 'projects.json'),
+    indexPath: path.join(stateDir, 'index.json'),
+    actionsPath: path.join(stateDir, 'actions.jsonl'),
+  };
+}
+
+async function readJsonFile<T>(filePath: string, fallback: T): Promise<T> {
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    return JSON.parse(raw) as T;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return fallback;
+    }
+    throw error;
+  }
+}
+
+async function writeJsonFile<T>(filePath: string, value: T) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, JSON.stringify(value, null, 2), 'utf8');
+}
+
+async function readEvents(dataDir: string): Promise<NormalizedHookEvent[]> {
+  const threadsDir = path.join(dataDir, 'threads');
+  try {
+    const entries = await fs.readdir(threadsDir, { withFileTypes: true });
+    const events: NormalizedHookEvent[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) {
+        continue;
+      }
+      const eventsPath = path.join(threadsDir, entry.name, 'events.jsonl');
+      try {
+        const raw = await fs.readFile(eventsPath, 'utf8');
+        const lines = raw.split('\n').filter((line) => line.trim().length > 0);
+        for (const line of lines) {
+          try {
+            const parsed = JSON.parse(line) as NormalizedHookEvent;
+            events.push(parsed);
+          } catch {
+            continue;
+          }
+        }
+      } catch {
+        continue;
+      }
+    }
+    return events;
+  } catch {
+    return [];
+  }
+}
+
+function shorten(text: string, limit: number) {
+  if (text.length <= limit) {
+    return text;
+  }
+  return `${text.slice(0, limit)}…`;
+}
+
+function sanitizeId(value: string) {
+  return value.replace(/[:.]/g, '').replace(/[^a-zA-Z0-9_-]/g, '-');
+}
+
+function buildSessionId(conversationId: string, startedAt: string) {
+  return `${sanitizeId(conversationId)}-${sanitizeId(startedAt)}`;
+}
+
+function tokenize(text: string): string[] {
+  if (!text) {
+    return [];
+  }
+  const matches = text.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+  return matches.filter((token) => token.length > 2 && !STOPWORDS.has(token));
+}
+
+function textSimilarity(a: string, b: string): number {
+  const tokensA = new Set(tokenize(a));
+  const tokensB = new Set(tokenize(b));
+  if (tokensA.size === 0 || tokensB.size === 0) {
+    return 0;
+  }
+  let intersection = 0;
+  for (const token of tokensA) {
+    if (tokensB.has(token)) {
+      intersection += 1;
+    }
+  }
+  const union = tokensA.size + tokensB.size - intersection;
+  if (union <= 0) {
+    return 0;
+  }
+  return intersection / union;
+}
+
+function normalizeFileName(filePath: string): string {
+  return path.basename(filePath).toLowerCase();
+}
+
+function fileOverlap(sessionFiles: string[], threadFiles: string[]): number {
+  if (!sessionFiles.length || !threadFiles.length) {
+    return 0;
+  }
+  const sessionSet = new Set(sessionFiles.map(normalizeFileName));
+  const threadSet = new Set(threadFiles.map(normalizeFileName));
+  let intersection = 0;
+  for (const file of sessionSet) {
+    if (threadSet.has(file)) {
+      intersection += 1;
+    }
+  }
+  return intersection / Math.max(sessionSet.size, threadSet.size);
+}
+
+function recencyBoost(lastActivityAt: string, now: Date): number {
+  const last = new Date(lastActivityAt).getTime();
+  if (Number.isNaN(last)) {
+    return 0;
+  }
+  const hours = Math.max(0, (now.getTime() - last) / (1000 * 60 * 60));
+  return Math.exp(-hours / 72);
+}
+
+function scoreSessionThread(
+  session: Session,
+  thread: Thread,
+  now: Date,
+): number {
+  const sessionText = `${session.titleCandidate} ${session.summary}`.trim();
+  const threadText = thread.textBlob ?? `${thread.title} ${thread.summary}`.trim();
+  const textScore = textSimilarity(sessionText, threadText);
+  const sameProject =
+    session.projectIds.some((projectId) =>
+      thread.relatedProjects.includes(projectId),
+    )
+      ? 1
+      : 0;
+  const recency = recencyBoost(thread.lastActivityAt, now);
+  const overlap = fileOverlap(session.touchedFiles, thread.recentFiles ?? []);
+  const pinned = thread.pinned ? 1 : 0;
+  const statusPenalty = thread.status === 'done' ? 0.6 : 1;
+
+  const score =
+    (0.45 * textScore +
+      0.25 * sameProject +
+      0.15 * recency +
+      0.1 * overlap +
+      0.05 * pinned) *
+    statusPenalty;
+  return Math.max(0, Math.min(1, score));
+}
+
+function computeConfidence(scores: ThreadScore[], picked: ThreadScore): number {
+  if (scores.length <= 1) {
+    return 1;
+  }
+  const sum = scores.reduce((total, entry) => total + Math.exp(entry.score), 0);
+  if (sum <= 0) {
+    return 0.5;
+  }
+  return Math.exp(picked.score) / sum;
+}
+
+function buildSessionSummary(draft: SessionDraft): string {
+  const response = draft.responseTexts[0];
+  const prompt = draft.promptTexts[0];
+  if (response) {
+    return shorten(response.trim(), 220);
+  }
+  if (prompt) {
+    return shorten(prompt.trim(), 220);
+  }
+  return 'Session activity captured.';
+}
+
+function buildTitleCandidate(draft: SessionDraft): string {
+  const prompt = draft.promptTexts[0];
+  if (prompt) {
+    return shorten(prompt.trim(), 80);
+  }
+  const response = draft.responseTexts[0];
+  if (response) {
+    return shorten(response.trim(), 80);
+  }
+  return 'Untitled Session';
+}
+
+function collectRecentFiles(sessions: Session[]): string[] {
+  const files: string[] = [];
+  for (const session of sessions) {
+    for (const file of session.touchedFiles) {
+      if (!files.includes(file)) {
+        files.push(file);
+      }
+    }
+    if (files.length >= MAX_RECENT_FILES) {
+      break;
+    }
+  }
+  return files.slice(0, MAX_RECENT_FILES);
+}
+
+function buildThreadText(thread: Thread, sessionsById: Map<string, Session>) {
+  const recentSessionText = thread.sessionIds
+    .slice(-MAX_THREAD_SESSION_TEXT)
+    .map((sessionId) => sessionsById.get(sessionId)?.summary ?? '')
+    .filter((text) => text.length > 0)
+    .join(' ');
+  return `${thread.title} ${thread.summary} ${recentSessionText}`.trim();
+}
+
+async function getGitRemote(root: string): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync('git', [
+      '-C',
+      root,
+      'config',
+      '--get',
+      'remote.origin.url',
+    ]);
+    const url = stdout.trim();
+    return url.length > 0 ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function resolveProjectInfo(root: string): Promise<ProjectInfo> {
+  const gitRemoteUrl = await getGitRemote(root);
+  const hash = createHash('sha256')
+    .update(`${gitRemoteUrl ?? ''}|${root}`)
+    .digest('hex')
+    .slice(0, 16);
+  return {
+    projectId: `proj_${hash}`,
+    name: path.basename(root) || root,
+    root,
+    gitRemoteUrl,
+  };
+}
+
+function buildSessionDrafts(events: NormalizedHookEvent[]): SessionDraft[] {
+  const grouped = new Map<string, NormalizedHookEvent[]>();
+  for (const event of events) {
+    const conversationId = event.conversation_id || 'unknown';
+    if (!grouped.has(conversationId)) {
+      grouped.set(conversationId, []);
+    }
+    grouped.get(conversationId)?.push(event);
+  }
+
+  const drafts: SessionDraft[] = [];
+
+  for (const [conversationId, conversationEvents] of grouped.entries()) {
+    const sorted = conversationEvents.sort((a, b) =>
+      (a.ts ?? '').localeCompare(b.ts ?? ''),
+    );
+    let current: SessionDraft | null = null;
+
+    const startSession = (event: NormalizedHookEvent): SessionDraft => {
+      const startedAt = event.ts ?? new Date().toISOString();
+      const sessionId = buildSessionId(conversationId, startedAt);
+      const draft: SessionDraft = {
+        sessionId,
+        conversationId,
+        startedAt,
+        lastEventAt: startedAt,
+        promptTexts: [],
+        responseTexts: [],
+        touchedFiles: new Set<string>(),
+        workspaceRoots: new Set<string>(),
+        generationIds: new Set<string>(),
+      };
+      drafts.push(draft);
+      return draft;
+    };
+
+    const ensureSession = (event: NormalizedHookEvent) => {
+      if (!current) {
+        current = startSession(event);
+      }
+    };
+
+    for (const event of sorted) {
+      if (event.hook_event_name === 'beforeSubmitPrompt') {
+        if (current) {
+          current = null;
+        }
+        current = startSession(event);
+      } else {
+        ensureSession(event);
+      }
+
+      if (!current) {
+        continue;
+      }
+
+      current.lastEventAt = event.ts ?? current.lastEventAt;
+
+      if (event.prompt?.text) {
+        current.promptTexts.push(event.prompt.text);
+      }
+      if (event.response?.text) {
+        current.responseTexts.push(event.response.text);
+      }
+      if (event.file_edit?.file_path) {
+        current.touchedFiles.add(event.file_edit.file_path);
+      }
+      if (event.workspace_roots?.length) {
+        for (const root of event.workspace_roots) {
+          if (root) {
+            current.workspaceRoots.add(root);
+          }
+        }
+      }
+      if (event.generation_id) {
+        current.generationIds.add(event.generation_id);
+      }
+
+      if (event.hook_event_name === 'stop') {
+        current = null;
+      }
+    }
+  }
+
+  return drafts;
+}
+
+export class AtlasStateManager {
+  private projects: Project[] = [];
+  private sessions: Session[] = [];
+  private threads: Thread[] = [];
+  private index: IndexState = {
+    version: STATE_VERSION,
+    updatedAt: new Date().toISOString(),
+  };
+
+  constructor(private readonly dataDir: string) {}
+
+  static async create(dataDir: string): Promise<AtlasStateManager> {
+    const manager = new AtlasStateManager(dataDir);
+    await manager.load();
+    return manager;
+  }
+
+  async load() {
+    const files = getStateFiles(this.dataDir);
+    this.projects = await readJsonFile<Project[]>(files.projectsPath, []);
+    this.sessions = await readJsonFile<Session[]>(files.sessionsPath, []);
+    this.threads = await readJsonFile<Thread[]>(files.threadsPath, []);
+    this.index = await readJsonFile<IndexState>(files.indexPath, {
+      version: STATE_VERSION,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  getState(): AtlasState {
+    return {
+      version: STATE_VERSION,
+      updatedAt: this.index.updatedAt,
+      activeThreadId: this.index.activeThreadId,
+      projects: this.projects,
+      sessions: this.sessions,
+      threads: this.threads,
+    };
+  }
+
+  getThreads(): Thread[] {
+    return [...this.threads];
+  }
+
+  getSessions(): Session[] {
+    return [...this.sessions];
+  }
+
+  getThread(threadId: string): Thread | undefined {
+    return this.threads.find((thread) => thread.threadId === threadId);
+  }
+
+  getSession(sessionId: string): Session | undefined {
+    return this.sessions.find((session) => session.sessionId === sessionId);
+  }
+
+  getSessionsForThread(threadId: string): Session[] {
+    return this.sessions
+      .filter((session) => session.threadId === threadId)
+      .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  }
+
+  async refreshFromEvents() {
+    const events = await readEvents(this.dataDir);
+    const drafts = buildSessionDrafts(events);
+    const now = new Date();
+
+    const existingSessions = new Map(
+      this.sessions.map((session) => [session.sessionId, session]),
+    );
+    const existingThreads = new Map(
+      this.threads.map((thread) => [thread.threadId, thread]),
+    );
+    const existingProjects = new Map(
+      this.projects.map((project) => [project.projectId, project]),
+    );
+
+    const projectCache = new Map<string, ProjectInfo>();
+
+    const sessions: Session[] = [];
+    for (const draft of drafts) {
+      const existing = existingSessions.get(draft.sessionId);
+      const projectIds: string[] = [];
+      for (const root of draft.workspaceRoots) {
+        if (!projectCache.has(root)) {
+          projectCache.set(root, await resolveProjectInfo(root));
+        }
+        const info = projectCache.get(root);
+        if (!info) {
+          continue;
+        }
+        projectIds.push(info.projectId);
+        const existingProject = existingProjects.get(info.projectId);
+        if (existingProject) {
+          existingProject.lastSeenAt = now.toISOString();
+          if (!existingProject.roots.includes(info.root)) {
+            existingProject.roots.push(info.root);
+          }
+          if (info.gitRemoteUrl) {
+            existingProject.gitRemoteUrl = info.gitRemoteUrl;
+          }
+        } else {
+          existingProjects.set(info.projectId, {
+            projectId: info.projectId,
+            name: info.name,
+            roots: [info.root],
+            gitRemoteUrl: info.gitRemoteUrl,
+            lastSeenAt: now.toISOString(),
+          });
+        }
+      }
+
+      const summary = buildSessionSummary(draft);
+      const titleCandidate = buildTitleCandidate(draft);
+      const uniqueProjectIds = Array.from(new Set(projectIds));
+
+      const session: Session = {
+        sessionId: draft.sessionId,
+        conversationId: draft.conversationId,
+        generationIds: Array.from(draft.generationIds),
+        projectIds: uniqueProjectIds,
+        startedAt: draft.startedAt,
+        lastEventAt: draft.lastEventAt,
+        titleCandidate,
+        summary,
+        threadId: existing?.threadId,
+        confidence: existing?.confidence,
+        tags: existing?.tags ?? [],
+        touchedFiles: Array.from(draft.touchedFiles),
+      };
+
+      sessions.push(session);
+    }
+
+    const sessionsById = new Map(sessions.map((session) => [session.sessionId, session]));
+
+    const threadScores: ThreadScore[] = [];
+    const threads = new Map(existingThreads);
+
+    for (const session of sessions) {
+      if (session.threadId && threads.has(session.threadId)) {
+        continue;
+      }
+      if (session.threadId && !threads.has(session.threadId)) {
+        session.threadId = undefined;
+      }
+
+      threadScores.length = 0;
+      for (const thread of threads.values()) {
+        threadScores.push({
+          thread,
+          score: scoreSessionThread(session, thread, now),
+        });
+      }
+      threadScores.sort((a, b) => b.score - a.score);
+
+      const best = threadScores[0];
+      if (!best || best.score < NEW_THREAD_THRESHOLD) {
+        const createdAt = session.startedAt || now.toISOString();
+        const threadId = randomUUID();
+        const plan = createEmptyPlan(now.toISOString());
+        const newThread: Thread = {
+          threadId,
+          title: session.titleCandidate || 'New Thread',
+          summary: session.summary,
+          status: 'active',
+          pinned: false,
+          createdAt,
+          updatedAt: now.toISOString(),
+          lastActivityAt: session.lastEventAt || createdAt,
+          relatedProjects: [...session.projectIds],
+          sessionIds: [],
+          plan,
+          externalLinks: [],
+          recentFiles: [...session.touchedFiles],
+        };
+        threads.set(threadId, newThread);
+        session.threadId = threadId;
+        session.confidence = 1;
+      } else {
+        session.threadId = best.thread.threadId;
+        session.confidence = computeConfidence(threadScores, best);
+      }
+    }
+
+    const sessionsByThread = new Map<string, Session[]>();
+    for (const session of sessions) {
+      if (!session.threadId) {
+        continue;
+      }
+      if (!sessionsByThread.has(session.threadId)) {
+        sessionsByThread.set(session.threadId, []);
+      }
+      sessionsByThread.get(session.threadId)?.push(session);
+    }
+
+    const nextThreads = new Map<string, Thread>();
+    for (const [threadId, threadSessions] of sessionsByThread.entries()) {
+      const existing = threads.get(threadId);
+      const sortedSessions = threadSessions.sort((a, b) =>
+        a.lastEventAt.localeCompare(b.lastEventAt),
+      );
+      const lastActivityAt =
+        sortedSessions[sortedSessions.length - 1]?.lastEventAt ??
+        existing?.lastActivityAt ??
+        now.toISOString();
+      const relatedProjects = Array.from(
+        new Set(sortedSessions.flatMap((session) => session.projectIds)),
+      );
+      const recentFiles = collectRecentFiles(
+        [...sortedSessions].reverse(),
+      );
+
+      const summary =
+        existing?.summary && existing.summary.trim().length > 0
+          ? existing.summary
+          : sortedSessions[sortedSessions.length - 1]?.summary ?? 'Thread summary';
+
+      const title =
+        existing?.title && existing.title.trim().length > 0
+          ? existing.title
+          : sortedSessions[0]?.titleCandidate ?? 'New Thread';
+
+      const createdAt = existing?.createdAt ?? sortedSessions[0]?.startedAt;
+
+      const thread: Thread = {
+        threadId,
+        title,
+        summary,
+        status: existing?.status ?? 'active',
+        pinned: existing?.pinned ?? false,
+        createdAt: createdAt ?? now.toISOString(),
+        updatedAt: now.toISOString(),
+        lastActivityAt,
+        relatedProjects,
+        sessionIds: sortedSessions.map((session) => session.sessionId),
+        plan: existing?.plan ?? createEmptyPlan(now.toISOString()),
+        externalLinks: existing?.externalLinks ?? [],
+        textBlob: existing?.textBlob,
+        recentFiles,
+      };
+      thread.textBlob = buildThreadText(thread, sessionsById);
+      nextThreads.set(threadId, thread);
+    }
+
+    for (const [threadId, thread] of threads.entries()) {
+      if (!nextThreads.has(threadId)) {
+        nextThreads.set(threadId, thread);
+      }
+    }
+
+    const nextThreadsList = Array.from(nextThreads.values());
+    const nextSessionsList = sessions;
+    const nextProjectsList = Array.from(existingProjects.values());
+
+    const latestThread = nextThreadsList
+      .slice()
+      .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt))[0];
+    this.index.activeThreadId = latestThread?.threadId ?? this.index.activeThreadId;
+    this.index.lastIngestedAt = now.toISOString();
+    this.index.updatedAt = now.toISOString();
+
+    this.threads = nextThreadsList;
+    this.sessions = nextSessionsList;
+    this.projects = nextProjectsList;
+
+    await this.save();
+  }
+
+  async save() {
+    const files = getStateFiles(this.dataDir);
+    await writeJsonFile(files.projectsPath, this.projects);
+    await writeJsonFile(files.sessionsPath, this.sessions);
+    await writeJsonFile(files.threadsPath, this.threads);
+    await writeJsonFile(files.indexPath, this.index);
+  }
+
+  async recordAction(type: UserActionType, details: Record<string, unknown>) {
+    const files = getStateFiles(this.dataDir);
+    const action: UserAction = {
+      actionId: randomUUID(),
+      ts: new Date().toISOString(),
+      type,
+      details,
+    };
+    await fs.mkdir(path.dirname(files.actionsPath), { recursive: true });
+    await fs.appendFile(files.actionsPath, `${JSON.stringify(action)}\n`, 'utf8');
+  }
+
+  async moveSession(sessionId: string, threadId: string) {
+    const session = this.getSession(sessionId);
+    if (!session) {
+      throw new Error('Session not found');
+    }
+    const previousThreadId = session.threadId;
+    session.threadId = threadId;
+    session.confidence = 1;
+    await this.recordAction('MOVE_SESSION', {
+      sessionId,
+      fromThreadId: previousThreadId,
+      toThreadId: threadId,
+    });
+    await this.refreshFromEvents();
+  }
+
+  async renameThread(threadId: string, title: string) {
+    const thread = this.getThread(threadId);
+    if (!thread) {
+      throw new Error('Thread not found');
+    }
+    thread.title = title;
+    thread.updatedAt = new Date().toISOString();
+    await this.recordAction('RENAME_THREAD', { threadId, title });
+    await this.save();
+  }
+
+  async setThreadPinned(threadId: string, pinned: boolean) {
+    const thread = this.getThread(threadId);
+    if (!thread) {
+      throw new Error('Thread not found');
+    }
+    thread.pinned = pinned;
+    thread.updatedAt = new Date().toISOString();
+    await this.recordAction(pinned ? 'PIN_THREAD' : 'UNPIN_THREAD', {
+      threadId,
+    });
+    await this.save();
+  }
+
+  async setThreadStatus(threadId: string, status: ThreadStatus) {
+    const thread = this.getThread(threadId);
+    if (!thread) {
+      throw new Error('Thread not found');
+    }
+    thread.status = status;
+    thread.updatedAt = new Date().toISOString();
+    const actionType: UserActionType =
+      status === 'done'
+        ? 'MARK_DONE'
+        : status === 'paused'
+          ? 'MARK_PAUSED'
+          : 'MARK_ACTIVE';
+    await this.recordAction(actionType, { threadId, status });
+    await this.save();
+  }
+
+  async mergeThreads(sourceThreadId: string, targetThreadId: string) {
+    if (sourceThreadId === targetThreadId) {
+      return;
+    }
+    const source = this.getThread(sourceThreadId);
+    const target = this.getThread(targetThreadId);
+    if (!source || !target) {
+      throw new Error('Thread not found');
+    }
+    for (const session of this.sessions) {
+      if (session.threadId === sourceThreadId) {
+        session.threadId = targetThreadId;
+      }
+    }
+    this.threads = this.threads.filter((thread) => thread.threadId !== sourceThreadId);
+    await this.recordAction('MERGE_THREADS', {
+      sourceThreadId,
+      targetThreadId,
+    });
+    await this.refreshFromEvents();
+  }
+
+  async setActiveThread(threadId?: string) {
+    this.index.activeThreadId = threadId;
+    this.index.updatedAt = new Date().toISOString();
+    await this.save();
+  }
+
+  async createThread(options: {
+    title: string;
+    summary?: string;
+    projectIds?: string[];
+    touchedFiles?: string[];
+  }): Promise<Thread> {
+    const now = new Date().toISOString();
+    const thread: Thread = {
+      threadId: randomUUID(),
+      title: options.title,
+      summary: options.summary ?? '',
+      status: 'active',
+      pinned: false,
+      createdAt: now,
+      updatedAt: now,
+      lastActivityAt: now,
+      relatedProjects: options.projectIds ?? [],
+      sessionIds: [],
+      plan: createEmptyPlan(now),
+      externalLinks: [],
+      recentFiles: options.touchedFiles ?? [],
+      textBlob: options.summary ?? options.title,
+    };
+    this.threads.push(thread);
+    await this.save();
+    return thread;
+  }
+}

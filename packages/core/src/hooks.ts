@@ -11,25 +11,29 @@ const HookEventBaseSchema = z.object({
 });
 
 const BeforeSubmitPromptSchema = HookEventBaseSchema.extend({
+  hook_event_name: z.literal('beforeSubmitPrompt'),
   prompt: z.string(),
   attachments: z.unknown().optional(),
 });
 
 const AfterAgentResponseSchema = HookEventBaseSchema.extend({
+  hook_event_name: z.literal('afterAgentResponse'),
   text: z.string(),
 });
 
 const AfterFileEditSchema = HookEventBaseSchema.extend({
+  hook_event_name: z.literal('afterFileEdit'),
   file_path: z.string(),
   edits: z.unknown().optional(),
 });
 
 const StopSchema = HookEventBaseSchema.extend({
+  hook_event_name: z.literal('stop'),
   status: z.string(),
   loop_count: z.number().optional(),
 });
 
-const KnownHookEventSchema = z.union([
+const KnownHookEventSchema = z.discriminatedUnion('hook_event_name', [
   BeforeSubmitPromptSchema,
   AfterAgentResponseSchema,
   AfterFileEditSchema,
@@ -206,20 +210,6 @@ export function normalizeHookEvent(
       normalized.status = parsed.status;
       normalized.loop_count = parsed.loop_count;
       break;
-    }
-    default: {
-      if ('prompt' in parsed && typeof parsed.prompt === 'string') {
-        normalized.prompt = truncateText(parsed.prompt, truncateLimit);
-      }
-      if ('text' in parsed && typeof parsed.text === 'string') {
-        normalized.response = truncateText(parsed.text, truncateLimit);
-      }
-      if ('file_path' in parsed && typeof parsed.file_path === 'string') {
-        normalized.file_edit = { file_path: parsed.file_path };
-      }
-      if ('status' in parsed && typeof parsed.status === 'string') {
-        normalized.status = parsed.status;
-      }
     }
   }
 

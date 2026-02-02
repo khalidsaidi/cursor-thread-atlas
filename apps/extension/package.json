@@ -18,7 +18,18 @@
     "onCommand:threadAtlas.openAuditLog",
     "onCommand:threadAtlas.refresh",
     "onCommand:threadAtlas.simulateHooks",
-    "onCommand:threadAtlas.openThreads"
+    "onCommand:threadAtlas.openThreads",
+    "onCommand:threadAtlas.openThreadDetails",
+    "onCommand:threadAtlas.openSessionDetails",
+    "onCommand:threadAtlas.resumeThread",
+    "onCommand:threadAtlas.moveSession",
+    "onCommand:threadAtlas.mergeThreads",
+    "onCommand:threadAtlas.renameThread",
+    "onCommand:threadAtlas.pinThread",
+    "onCommand:threadAtlas.unpinThread",
+    "onCommand:threadAtlas.markThreadDone",
+    "onCommand:threadAtlas.pauseThread",
+    "onCommand:threadAtlas.markThreadActive"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -67,8 +78,111 @@
       {
         "command": "threadAtlas.openThreads",
         "title": "Thread Atlas: Open Threads"
+      },
+      {
+        "command": "threadAtlas.openThreadDetails",
+        "title": "Thread Atlas: Open Thread Details"
+      },
+      {
+        "command": "threadAtlas.openSessionDetails",
+        "title": "Thread Atlas: Open Session Details"
+      },
+      {
+        "command": "threadAtlas.resumeThread",
+        "title": "Thread Atlas: Resume Thread (Copy Recap)"
+      },
+      {
+        "command": "threadAtlas.moveSession",
+        "title": "Thread Atlas: Move Session"
+      },
+      {
+        "command": "threadAtlas.mergeThreads",
+        "title": "Thread Atlas: Merge Threads"
+      },
+      {
+        "command": "threadAtlas.renameThread",
+        "title": "Thread Atlas: Rename Thread"
+      },
+      {
+        "command": "threadAtlas.pinThread",
+        "title": "Thread Atlas: Pin Thread"
+      },
+      {
+        "command": "threadAtlas.unpinThread",
+        "title": "Thread Atlas: Unpin Thread"
+      },
+      {
+        "command": "threadAtlas.markThreadDone",
+        "title": "Thread Atlas: Mark Thread Done"
+      },
+      {
+        "command": "threadAtlas.pauseThread",
+        "title": "Thread Atlas: Pause Thread"
+      },
+      {
+        "command": "threadAtlas.markThreadActive",
+        "title": "Thread Atlas: Mark Thread Active"
       }
-    ]
+    ],
+    "menus": {
+      "view/item/context": [
+        {
+          "command": "threadAtlas.openThreadDetails",
+          "when": "view == threadAtlasView && viewItem == threadAtlas.thread",
+          "group": "navigation"
+        },
+        {
+          "command": "threadAtlas.resumeThread",
+          "when": "view == threadAtlasView && viewItem == threadAtlas.thread",
+          "group": "inline"
+        },
+        {
+          "command": "threadAtlas.renameThread",
+          "when": "view == threadAtlasView && viewItem == threadAtlas.thread",
+          "group": "2_edit"
+        },
+        {
+          "command": "threadAtlas.pinThread",
+          "when": "view == threadAtlasView && viewItem == threadAtlas.thread",
+          "group": "2_edit"
+        },
+        {
+          "command": "threadAtlas.unpinThread",
+          "when": "view == threadAtlasView && viewItem == threadAtlas.thread",
+          "group": "2_edit"
+        },
+        {
+          "command": "threadAtlas.markThreadDone",
+          "when": "view == threadAtlasView && viewItem == threadAtlas.thread",
+          "group": "3_status"
+        },
+        {
+          "command": "threadAtlas.pauseThread",
+          "when": "view == threadAtlasView && viewItem == threadAtlas.thread",
+          "group": "3_status"
+        },
+        {
+          "command": "threadAtlas.markThreadActive",
+          "when": "view == threadAtlasView && viewItem == threadAtlas.thread",
+          "group": "3_status"
+        },
+        {
+          "command": "threadAtlas.mergeThreads",
+          "when": "view == threadAtlasView && viewItem == threadAtlas.thread",
+          "group": "4_manage"
+        },
+        {
+          "command": "threadAtlas.moveSession",
+          "when": "view == threadAtlasView && viewItem == threadAtlas.session",
+          "group": "4_manage"
+        },
+        {
+          "command": "threadAtlas.openSessionDetails",
+          "when": "view == threadAtlasView && viewItem == threadAtlas.session",
+          "group": "navigation"
+        }
+      ]
+    }
   },
   "scripts": {
     "vscode:prepublish": "pnpm run package",

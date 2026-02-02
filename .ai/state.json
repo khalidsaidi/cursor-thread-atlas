@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
-  "phase": "Phase 2",
-  "status": "hooks-ingestion-mvp",
-  "notes": "Hook runner + core normalization implemented; extension installs hooks, logs audit events, and shows TreeView.",
+  "phase": "Phase 3",
+  "status": "threads-mvp",
+  "notes": "Sessionization + baseline threading + manual controls + thread detail/resume UI; audit log retained.",
   "updatedAt": "2026-02-02"
 }

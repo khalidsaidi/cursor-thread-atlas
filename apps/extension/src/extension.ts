@@ -7,7 +7,10 @@ import {
   installHooks,
   uninstallHooks,
 } from './hooks/installer';
+import type { Session, Thread } from './state/types';
+import { AtlasStateManager } from './state/atlasState';
 import { ThreadAtlasTreeProvider } from './views/threadAtlasTree';
+import { buildResumeText, openThreadDetailPanel } from './views/threadDetailPanel';
 
 async function ensureStorageFolders(context: vscode.ExtensionContext) {
   await vscode.workspace.fs.createDirectory(context.globalStorageUri);
@@ -16,6 +19,9 @@ async function ensureStorageFolders(context: vscode.ExtensionContext) {
   );
   await vscode.workspace.fs.createDirectory(
     vscode.Uri.joinPath(context.globalStorageUri, 'bin'),
+  );
+  await vscode.workspace.fs.createDirectory(
+    vscode.Uri.joinPath(context.globalStorageUri, 'state'),
   );
 }
 
@@ -158,6 +164,11 @@ export async function activate(context: vscode.ExtensionContext) {
 
   await ensureStorageFolders(context);
 
+  const stateManager = await AtlasStateManager.create(
+    context.globalStorageUri.fsPath,
+  );
+  await stateManager.refreshFromEvents();
+
   let runnerPath = '';
   try {
     runnerPath = await copyRunnerToGlobalStorage(context);
@@ -180,6 +191,7 @@ export async function activate(context: vscode.ExtensionContext) {
   const treeProvider = new ThreadAtlasTreeProvider(
     context.globalStorageUri.fsPath,
     outputChannel,
+    stateManager,
   );
   const treeView = vscode.window.createTreeView('threadAtlasView', {
     treeDataProvider: treeProvider,
@@ -205,6 +217,80 @@ export async function activate(context: vscode.ExtensionContext) {
       statusBarItem.text = 'Thread Atlas: OFF';
       statusBarItem.command = 'threadAtlas.installHooks';
     }
+  }
+
+  async function refreshState() {
+    await stateManager.refreshFromEvents();
+    treeProvider.refresh();
+  }
+
+  async function pickThread(options?: {
+    includeCreate?: boolean;
+    placeholder?: string;
+  }): Promise<Thread | null> {
+    const threads = stateManager
+      .getThreads()
+      .slice()
+      .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+    const items: (vscode.QuickPickItem & {
+      thread?: Thread;
+      createNew?: boolean;
+    })[] = threads.map((thread) => ({
+      label: thread.title,
+      description: thread.summary || thread.status,
+      detail: new Date(thread.lastActivityAt).toLocaleString(),
+      thread,
+    }));
+
+    if (options?.includeCreate) {
+      items.unshift({
+        label: '$(plus) New Thread',
+        description: 'Create a new thread',
+        createNew: true,
+      });
+    }
+
+    const pick = await vscode.window.showQuickPick(items, {
+      placeHolder: options?.placeholder ?? 'Select a thread',
+    });
+    if (!pick) {
+      return null;
+    }
+    if (pick.createNew) {
+      const title = await vscode.window.showInputBox({
+        prompt: 'New thread title',
+      });
+      if (!title) {
+        return null;
+      }
+      return stateManager.createThread({ title });
+    }
+    return pick.thread ?? null;
+  }
+
+  async function pickSession(options?: {
+    placeholder?: string;
+  }): Promise<Session | null> {
+    const threadsById = new Map(
+      stateManager.getThreads().map((thread) => [thread.threadId, thread]),
+    );
+    const sessions = stateManager
+      .getSessions()
+      .slice()
+      .sort((a, b) => b.lastEventAt.localeCompare(a.lastEventAt));
+    const items: (vscode.QuickPickItem & { session?: Session })[] = sessions.map(
+      (session) => ({
+        label: session.titleCandidate,
+        description:
+          threadsById.get(session.threadId ?? '')?.title ?? 'Unassigned',
+        detail: new Date(session.lastEventAt).toLocaleString(),
+        session,
+      }),
+    );
+    const pick = await vscode.window.showQuickPick(items, {
+      placeHolder: options?.placeholder ?? 'Select a session',
+    });
+    return pick?.session ?? null;
   }
 
   const helloCommand = vscode.commands.registerCommand(
@@ -277,8 +363,8 @@ export async function activate(context: vscode.ExtensionContext) {
 
   const refreshCommand = vscode.commands.registerCommand(
     'threadAtlas.refresh',
-    () => {
-      treeProvider.refresh();
+    async () => {
+      await refreshState();
     },
   );
 
@@ -294,10 +380,201 @@ export async function activate(context: vscode.ExtensionContext) {
       const conversationId = await writeSimulatedEvents(
         context.globalStorageUri.fsPath,
       );
-      treeProvider.refresh();
+      await refreshState();
       vscode.window.showInformationMessage(
         `Simulated hook events written for ${conversationId}.`,
       );
+    },
+  );
+
+  const openThreadDetailsCommand = vscode.commands.registerCommand(
+    'threadAtlas.openThreadDetails',
+    async (threadId?: string) => {
+      const thread =
+        threadId && typeof threadId === 'string'
+          ? stateManager.getThread(threadId)
+          : await pickThread();
+      if (!thread) {
+        return;
+      }
+      const sessions = stateManager.getSessionsForThread(thread.threadId);
+      await openThreadDetailPanel(thread, sessions, async (text) => {
+        await vscode.env.clipboard.writeText(text);
+        vscode.window.showInformationMessage(
+          'Thread resume copied to clipboard.',
+        );
+      });
+    },
+  );
+
+  const openSessionDetailsCommand = vscode.commands.registerCommand(
+    'threadAtlas.openSessionDetails',
+    async (sessionId?: string) => {
+      const session =
+        sessionId && typeof sessionId === 'string'
+          ? stateManager.getSession(sessionId)
+          : await pickSession();
+      if (!session) {
+        return;
+      }
+      treeProvider.showSessionDetails(session);
+    },
+  );
+
+  const resumeThreadCommand = vscode.commands.registerCommand(
+    'threadAtlas.resumeThread',
+    async (threadId?: string) => {
+      const thread =
+        threadId && typeof threadId === 'string'
+          ? stateManager.getThread(threadId)
+          : await pickThread();
+      if (!thread) {
+        return;
+      }
+      await vscode.env.clipboard.writeText(buildResumeText(thread));
+      vscode.window.showInformationMessage('Thread resume copied to clipboard.');
+    },
+  );
+
+  const moveSessionCommand = vscode.commands.registerCommand(
+    'threadAtlas.moveSession',
+    async (sessionId?: string) => {
+      const session =
+        sessionId && typeof sessionId === 'string'
+          ? stateManager.getSession(sessionId)
+          : await pickSession({ placeholder: 'Select a session to move' });
+      if (!session) {
+        return;
+      }
+      const targetThread = await pickThread({
+        includeCreate: true,
+        placeholder: 'Move session to thread',
+      });
+      if (!targetThread) {
+        return;
+      }
+      await stateManager.moveSession(session.sessionId, targetThread.threadId);
+      await refreshState();
+      vscode.window.showInformationMessage('Session moved.');
+    },
+  );
+
+  const mergeThreadsCommand = vscode.commands.registerCommand(
+    'threadAtlas.mergeThreads',
+    async (sourceThreadId?: string) => {
+      const source =
+        sourceThreadId && typeof sourceThreadId === 'string'
+          ? stateManager.getThread(sourceThreadId)
+          : await pickThread({ placeholder: 'Select source thread' });
+      if (!source) {
+        return;
+      }
+      const target = await pickThread({
+        placeholder: 'Select target thread',
+      });
+      if (!target || target.threadId === source.threadId) {
+        return;
+      }
+      await stateManager.mergeThreads(source.threadId, target.threadId);
+      await refreshState();
+      vscode.window.showInformationMessage('Threads merged.');
+    },
+  );
+
+  const renameThreadCommand = vscode.commands.registerCommand(
+    'threadAtlas.renameThread',
+    async (threadId?: string) => {
+      const thread =
+        threadId && typeof threadId === 'string'
+          ? stateManager.getThread(threadId)
+          : await pickThread();
+      if (!thread) {
+        return;
+      }
+      const title = await vscode.window.showInputBox({
+        prompt: 'Rename thread',
+        value: thread.title,
+      });
+      if (!title) {
+        return;
+      }
+      await stateManager.renameThread(thread.threadId, title);
+      await refreshState();
+    },
+  );
+
+  const pinThreadCommand = vscode.commands.registerCommand(
+    'threadAtlas.pinThread',
+    async (threadId?: string) => {
+      const thread =
+        threadId && typeof threadId === 'string'
+          ? stateManager.getThread(threadId)
+          : await pickThread();
+      if (!thread) {
+        return;
+      }
+      await stateManager.setThreadPinned(thread.threadId, true);
+      await refreshState();
+    },
+  );
+
+  const unpinThreadCommand = vscode.commands.registerCommand(
+    'threadAtlas.unpinThread',
+    async (threadId?: string) => {
+      const thread =
+        threadId && typeof threadId === 'string'
+          ? stateManager.getThread(threadId)
+          : await pickThread();
+      if (!thread) {
+        return;
+      }
+      await stateManager.setThreadPinned(thread.threadId, false);
+      await refreshState();
+    },
+  );
+
+  const markThreadDoneCommand = vscode.commands.registerCommand(
+    'threadAtlas.markThreadDone',
+    async (threadId?: string) => {
+      const thread =
+        threadId && typeof threadId === 'string'
+          ? stateManager.getThread(threadId)
+          : await pickThread();
+      if (!thread) {
+        return;
+      }
+      await stateManager.setThreadStatus(thread.threadId, 'done');
+      await refreshState();
+    },
+  );
+
+  const pauseThreadCommand = vscode.commands.registerCommand(
+    'threadAtlas.pauseThread',
+    async (threadId?: string) => {
+      const thread =
+        threadId && typeof threadId === 'string'
+          ? stateManager.getThread(threadId)
+          : await pickThread();
+      if (!thread) {
+        return;
+      }
+      await stateManager.setThreadStatus(thread.threadId, 'paused');
+      await refreshState();
+    },
+  );
+
+  const markThreadActiveCommand = vscode.commands.registerCommand(
+    'threadAtlas.markThreadActive',
+    async (threadId?: string) => {
+      const thread =
+        threadId && typeof threadId === 'string'
+          ? stateManager.getThread(threadId)
+          : await pickThread();
+      if (!thread) {
+        return;
+      }
+      await stateManager.setThreadStatus(thread.threadId, 'active');
+      await refreshState();
     },
   );
 
@@ -316,6 +593,17 @@ export async function activate(context: vscode.ExtensionContext) {
     openThreadsCommand,
     refreshCommand,
     simulateCommand,
+    openThreadDetailsCommand,
+    openSessionDetailsCommand,
+    resumeThreadCommand,
+    moveSessionCommand,
+    mergeThreadsCommand,
+    renameThreadCommand,
+    pinThreadCommand,
+    unpinThreadCommand,
+    markThreadDoneCommand,
+    pauseThreadCommand,
+    markThreadActiveCommand,
     showEventDetailsCommand,
     treeView,
     outputChannel,
