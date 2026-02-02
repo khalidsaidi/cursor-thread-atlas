@@ -71,7 +71,7 @@ function buildWslRunnerCommand(
   linuxRunnerPath: string,
   dataDir: string,
 ) {
-  return `cmd /c "wsl.exe" -e "${linuxNodePath}" "${linuxRunnerPath}" --data-dir "${dataDir}"`;
+  return `cmd /c "echo ThreadAtlasHook>> %TEMP%\\\\thread-atlas-hook.log & wsl.exe -e \"${linuxNodePath}\" \"${linuxRunnerPath}\" --data-dir \"${dataDir}\""`;
 }
 
 type BaselineConfig = {
@@ -1926,6 +1926,18 @@ export async function activate(context: vscode.ExtensionContext) {
       )
         .map((target) => `- ${target} (${getHooksLocationLabel(target)})`)
         .join('\n');
+      const windowsLogPath = extraHooksTargets.length
+        ? extraHooksTargets[0].replace(
+            '/AppData/Roaming/Cursor/User/hooks.json',
+            '/AppData/Local/Temp/thread-atlas-hook.log',
+          )
+        : '';
+      const windowsLogExists = windowsLogPath
+        ? await fs
+            .stat(windowsLogPath)
+            .then(() => true)
+            .catch(() => false)
+        : false;
       const buildInfo = await readBuildInfo(context);
       const extensionVersion =
         context.extension.packageJSON?.version ?? buildInfo.version ?? 'unknown';
@@ -1972,6 +1984,8 @@ export async function activate(context: vscode.ExtensionContext) {
         `WSL runner command: ${wslRunnerCommand}`,
         `Node path: ${process.execPath}`,
         `Runner path: ${runnerPath || 'n/a'}`,
+        `Windows hook log: ${windowsLogPath || 'n/a'}`,
+        `Windows hook log present: ${windowsLogExists ? 'yes' : 'no'}`,
         `THREAD_ATLAS_DATA_DIR: ${process.env.THREAD_ATLAS_DATA_DIR ?? 'unset'}`,
         `Global storage dir: ${context.globalStorageUri.fsPath}`,
         `Hooks installed: ${Object.values(hookStatus).every(Boolean)}`,

@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
-  "status": "wsl-appdata-scan",
-  "notes": "Fallback scan of /mnt/c/Users for Windows hooks.json when APPDATA lookup fails.",
+  "status": "hook-exec-log",
+  "notes": "Add Windows hook execution log and report presence in diagnostics.",
   "updatedAt": "2026-02-02"
 }
