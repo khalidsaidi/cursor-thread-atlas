@@ -275,9 +275,24 @@ export class ThreadAtlasTreeProvider
       `Started: ${session.startedAt}`,
       `Last Event: ${session.lastEventAt}`,
       `Thread: ${session.threadId ?? 'unassigned'}`,
+      `Assigned Thread: ${session.assignedThreadId ?? 'unknown'}`,
+      `Best Score: ${session.bestScore ?? 'n/a'}`,
+      `Second Best: ${session.secondBestScore ?? 'n/a'}`,
+      `Assigned Score: ${session.assignedScore ?? 'n/a'}`,
       `Summary: ${session.summary}`,
       `Touched Files: ${session.touchedFiles.join(', ') || 'none'}`,
     ];
+    if (session.scoreFeatures) {
+      lines.push(
+        `Features: textSim=${session.scoreFeatures.textSim.toFixed(2)}, recency=${session.scoreFeatures.recency.toFixed(
+          2,
+        )}, fileOverlap=${session.scoreFeatures.fileOverlap.toFixed(
+          2,
+        )}, sameProject=${session.scoreFeatures.sameProject.toFixed(
+          2,
+        )}, pinned=${session.scoreFeatures.pinned.toFixed(2)}`,
+      );
+    }
     this.outputChannel.clear();
     this.outputChannel.appendLine(lines.join('\n'));
     this.outputChannel.show(true);

@@ -22,7 +22,7 @@ function formatStatus(status: string) {
   return status.charAt(0).toUpperCase() + status.slice(1);
 }
 
-export function buildResumeText(thread: Thread): string {
+export function buildResumeText(thread: Thread, sessions: Session[] = []): string {
   const goal = thread.plan.goal || thread.summary || thread.title;
   const currentPlan =
     thread.plan.currentPlan.length > 0
@@ -32,8 +32,11 @@ export function buildResumeText(thread: Thread): string {
     thread.plan.nextActions.length > 0
       ? thread.plan.nextActions
       : ['(add next actions)'];
+  const touchedFiles = Array.from(
+    new Set(sessions.flatMap((session) => session.touchedFiles)),
+  ).slice(0, 12);
 
-  return [
+  const lines = [
     `Goal: ${goal}`,
     '',
     'Plan:',
@@ -41,7 +44,14 @@ export function buildResumeText(thread: Thread): string {
     '',
     'Next steps:',
     ...nextActions.map((item) => `- ${item}`),
-  ].join('\n');
+  ];
+
+  if (touchedFiles.length > 0) {
+    lines.push('', 'Touched files:');
+    lines.push(...touchedFiles.map((file) => `- ${file}`));
+  }
+
+  return lines.join('\n');
 }
 
 export async function openThreadDetailPanel(
@@ -212,7 +222,7 @@ export async function openThreadDetailPanel(
 
   panel.webview.onDidReceiveMessage(async (message) => {
     if (message?.command === 'resume') {
-      await onResume(buildResumeText(thread));
+      await onResume(buildResumeText(thread, sessions));
     }
     if (message?.command === 'refresh') {
       panel.dispose();

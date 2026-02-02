@@ -20,7 +20,17 @@ const execFileAsync = promisify(execFile);
 const STATE_VERSION = 1;
 const MAX_RECENT_FILES = 40;
 const MAX_THREAD_SESSION_TEXT = 5;
-const NEW_THREAD_THRESHOLD = 0.42;
+const DEFAULT_BASELINE_CONFIG = {
+  version: 1,
+  threshold: 0.38,
+  weights: {
+    textSim: 0.45,
+    sameProject: 0.25,
+    recency: 0.15,
+    fileOverlap: 0.1,
+    pinned: 0.05,
+  },
+};
 const STOPWORDS = new Set([
   'the',
   'and',
@@ -97,9 +107,24 @@ type ProjectInfo = {
   gitRemoteUrl?: string;
 };
 
+type ScoreFeatures = {
+  textSim: number;
+  recency: number;
+  fileOverlap: number;
+  sameProject: number;
+  pinned: number;
+};
+
 type ThreadScore = {
   thread: Thread;
   score: number;
+  features: ScoreFeatures;
+};
+
+type BaselineConfig = {
+  version: number;
+  threshold: number;
+  weights: ScoreFeatures;
 };
 
 type StateFiles = {
@@ -108,7 +133,7 @@ type StateFiles = {
   sessionsPath: string;
   projectsPath: string;
   indexPath: string;
-  actionsPath: string;
+  scoreDebugPath: string;
 };
 
 function getStateFiles(dataDir: string): StateFiles {
@@ -119,7 +144,35 @@ function getStateFiles(dataDir: string): StateFiles {
     sessionsPath: path.join(stateDir, 'sessions.json'),
     projectsPath: path.join(stateDir, 'projects.json'),
     indexPath: path.join(stateDir, 'index.json'),
-    actionsPath: path.join(stateDir, 'actions.jsonl'),
+    scoreDebugPath: path.join(stateDir, 'score-debug.jsonl'),
+  };
+}
+
+type TrainingFiles = {
+  trainingDir: string;
+  actionsPath: string;
+  examplesPath: string;
+};
+
+function getTrainingFiles(dataDir: string): TrainingFiles {
+  const trainingDir = path.join(dataDir, 'training');
+  return {
+    trainingDir,
+    actionsPath: path.join(trainingDir, 'actions.jsonl'),
+    examplesPath: path.join(trainingDir, 'examples.jsonl'),
+  };
+}
+
+type ModelFiles = {
+  modelDir: string;
+  baselinePath: string;
+};
+
+function getModelFiles(dataDir: string): ModelFiles {
+  const modelDir = path.join(dataDir, 'model');
+  return {
+    modelDir,
+    baselinePath: path.join(modelDir, 'baseline.json'),
   };
 }
 
@@ -138,6 +191,29 @@ async function readJsonFile<T>(filePath: string, fallback: T): Promise<T> {
 async function writeJsonFile<T>(filePath: string, value: T) {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   await fs.writeFile(filePath, JSON.stringify(value, null, 2), 'utf8');
+}
+
+async function loadBaselineConfig(dataDir: string): Promise<BaselineConfig> {
+  const { baselinePath } = getModelFiles(dataDir);
+  try {
+    const raw = await fs.readFile(baselinePath, 'utf8');
+    const parsed = JSON.parse(raw) as BaselineConfig;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.threshold !== 'number' ||
+      !parsed.weights
+    ) {
+      throw new Error('Invalid baseline config');
+    }
+    return parsed;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      // fall back to defaults if invalid
+    }
+    await writeJsonFile(baselinePath, DEFAULT_BASELINE_CONFIG);
+    return DEFAULT_BASELINE_CONFIG;
+  }
 }
 
 async function readEvents(dataDir: string): Promise<NormalizedHookEvent[]> {
@@ -169,6 +245,36 @@ async function readEvents(dataDir: string): Promise<NormalizedHookEvent[]> {
   } catch {
     return [];
   }
+}
+
+async function appendScoreDebug(
+  dataDir: string,
+  record: Record<string, unknown>,
+) {
+  const { scoreDebugPath } = getStateFiles(dataDir);
+  await appendJsonLine(scoreDebugPath, record);
+}
+
+async function appendTrainingAction(dataDir: string, action: UserAction) {
+  const { actionsPath } = getTrainingFiles(dataDir);
+  await appendJsonLine(actionsPath, action as Record<string, unknown>);
+}
+
+async function appendTrainingExample(
+  dataDir: string,
+  record: Record<string, unknown>,
+) {
+  const { examplesPath } = getTrainingFiles(dataDir);
+  await appendJsonLine(examplesPath, record);
+}
+
+async function appendJsonLine(filePath: string, record: Record<string, unknown>) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.appendFile(filePath, `${JSON.stringify(record)}\n`, 'utf8');
+}
+
+function hashId(value: string): string {
+  return createHash('sha256').update(value).digest('hex').slice(0, 16);
 }
 
 function shorten(text: string, limit: number) {
@@ -241,11 +347,11 @@ function recencyBoost(lastActivityAt: string, now: Date): number {
   return Math.exp(-hours / 72);
 }
 
-function scoreSessionThread(
+function computeScoreFeatures(
   session: Session,
   thread: Thread,
   now: Date,
-): number {
+): ScoreFeatures {
   const sessionText = `${session.titleCandidate} ${session.summary}`.trim();
   const threadText = thread.textBlob ?? `${thread.title} ${thread.summary}`.trim();
   const textScore = textSimilarity(sessionText, threadText);
@@ -258,16 +364,43 @@ function scoreSessionThread(
   const recency = recencyBoost(thread.lastActivityAt, now);
   const overlap = fileOverlap(session.touchedFiles, thread.recentFiles ?? []);
   const pinned = thread.pinned ? 1 : 0;
-  const statusPenalty = thread.status === 'done' ? 0.6 : 1;
+  return {
+    textSim: textScore,
+    recency,
+    fileOverlap: overlap,
+    sameProject,
+    pinned,
+  };
+}
 
+function scoreWithConfig(
+  features: ScoreFeatures,
+  config: BaselineConfig,
+  status: ThreadStatus,
+): number {
+  const statusPenalty = status === 'done' ? 0.6 : 1;
   const score =
-    (0.45 * textScore +
-      0.25 * sameProject +
-      0.15 * recency +
-      0.1 * overlap +
-      0.05 * pinned) *
+    (config.weights.textSim * features.textSim +
+      config.weights.sameProject * features.sameProject +
+      config.weights.recency * features.recency +
+      config.weights.fileOverlap * features.fileOverlap +
+      config.weights.pinned * features.pinned) *
     statusPenalty;
   return Math.max(0, Math.min(1, score));
+}
+
+function scoreSessionThread(
+  session: Session,
+  thread: Thread,
+  now: Date,
+  config: BaselineConfig,
+): ThreadScore {
+  const features = computeScoreFeatures(session, thread, now);
+  return {
+    thread,
+    features,
+    score: scoreWithConfig(features, config, thread.status),
+  };
 }
 
 function computeConfidence(scores: ThreadScore[], picked: ThreadScore): number {
@@ -279,6 +412,29 @@ function computeConfidence(scores: ThreadScore[], picked: ThreadScore): number {
     return 0.5;
   }
   return Math.exp(picked.score) / sum;
+}
+
+function emptyFeatures(): ScoreFeatures {
+  return {
+    textSim: 0,
+    recency: 0,
+    fileOverlap: 0,
+    sameProject: 0,
+    pinned: 0,
+  };
+}
+
+function buildCandidateScores(
+  session: Session,
+  threads: Iterable<Thread>,
+  now: Date,
+  config: BaselineConfig,
+): ThreadScore[] {
+  const scores: ThreadScore[] = [];
+  for (const thread of threads) {
+    scores.push(scoreSessionThread(session, thread, now, config));
+  }
+  return scores.sort((a, b) => b.score - a.score);
 }
 
 function buildSessionSummary(draft: SessionDraft): string {
@@ -450,6 +606,7 @@ export class AtlasStateManager {
   private projects: Project[] = [];
   private sessions: Session[] = [];
   private threads: Thread[] = [];
+  private baselineConfig: BaselineConfig = DEFAULT_BASELINE_CONFIG;
   private index: IndexState = {
     version: STATE_VERSION,
     updatedAt: new Date().toISOString(),
@@ -472,6 +629,7 @@ export class AtlasStateManager {
       version: STATE_VERSION,
       updatedAt: new Date().toISOString(),
     });
+    this.baselineConfig = await loadBaselineConfig(this.dataDir);
   }
 
   getState(): AtlasState {
@@ -508,6 +666,7 @@ export class AtlasStateManager {
   }
 
   async refreshFromEvents() {
+    this.baselineConfig = await loadBaselineConfig(this.dataDir);
     const events = await readEvents(this.dataDir);
     const drafts = buildSessionDrafts(events);
     const now = new Date();
@@ -581,52 +740,91 @@ export class AtlasStateManager {
 
     const sessionsById = new Map(sessions.map((session) => [session.sessionId, session]));
 
-    const threadScores: ThreadScore[] = [];
     const threads = new Map(existingThreads);
+    const baselineConfig = this.baselineConfig;
 
     for (const session of sessions) {
-      if (session.threadId && threads.has(session.threadId)) {
-        continue;
-      }
-      if (session.threadId && !threads.has(session.threadId)) {
-        session.threadId = undefined;
+      const previous = existingSessions.get(session.sessionId);
+      let assignedThreadId = session.threadId;
+      if (assignedThreadId && !threads.has(assignedThreadId)) {
+        assignedThreadId = undefined;
       }
 
-      threadScores.length = 0;
-      for (const thread of threads.values()) {
-        threadScores.push({
-          thread,
-          score: scoreSessionThread(session, thread, now),
-        });
-      }
-      threadScores.sort((a, b) => b.score - a.score);
+      const candidateScores = buildCandidateScores(
+        session,
+        threads.values(),
+        now,
+        baselineConfig,
+      );
 
-      const best = threadScores[0];
-      if (!best || best.score < NEW_THREAD_THRESHOLD) {
-        const createdAt = session.startedAt || now.toISOString();
-        const threadId = randomUUID();
-        const plan = createEmptyPlan(now.toISOString());
-        const newThread: Thread = {
-          threadId,
-          title: session.titleCandidate || 'New Thread',
-          summary: session.summary,
-          status: 'active',
-          pinned: false,
-          createdAt,
-          updatedAt: now.toISOString(),
-          lastActivityAt: session.lastEventAt || createdAt,
-          relatedProjects: [...session.projectIds],
-          sessionIds: [],
-          plan,
-          externalLinks: [],
-          recentFiles: [...session.touchedFiles],
-        };
-        threads.set(threadId, newThread);
-        session.threadId = threadId;
-        session.confidence = 1;
+      const best = candidateScores[0];
+      const second = candidateScores[1];
+
+      if (!assignedThreadId) {
+        if (!best || best.score < baselineConfig.threshold) {
+          const createdAt = session.startedAt || now.toISOString();
+          const threadId = randomUUID();
+          const plan = createEmptyPlan(now.toISOString());
+          const newThread: Thread = {
+            threadId,
+            title: session.titleCandidate || 'New Thread',
+            summary: session.summary,
+            status: 'active',
+            pinned: false,
+            createdAt,
+            updatedAt: now.toISOString(),
+            lastActivityAt: session.lastEventAt || createdAt,
+            relatedProjects: [...session.projectIds],
+            sessionIds: [],
+            plan,
+            externalLinks: [],
+            recentFiles: [...session.touchedFiles],
+          };
+          threads.set(threadId, newThread);
+          assignedThreadId = threadId;
+        } else {
+          assignedThreadId = best.thread.threadId;
+        }
+      }
+
+      session.threadId = assignedThreadId;
+      session.assignedThreadId = assignedThreadId;
+      session.bestScore = best?.score;
+      session.secondBestScore = second?.score;
+
+      const assignedCandidate = candidateScores.find(
+        (candidate) => candidate.thread.threadId === assignedThreadId,
+      );
+      if (assignedCandidate) {
+        session.assignedScore = assignedCandidate.score;
+        session.scoreFeatures = assignedCandidate.features;
+        session.confidence = computeConfidence(candidateScores, assignedCandidate);
       } else {
-        session.threadId = best.thread.threadId;
-        session.confidence = computeConfidence(threadScores, best);
+        session.assignedScore = assignedThreadId ? 1 : undefined;
+        session.scoreFeatures = emptyFeatures();
+        session.confidence = assignedThreadId ? 1 : undefined;
+      }
+
+      const shouldLogDebug =
+        !previous ||
+        previous.threadId !== assignedThreadId ||
+        previous.lastEventAt !== session.lastEventAt;
+      if (shouldLogDebug) {
+        const topCandidates = candidateScores.slice(0, 3).map((candidate) => ({
+          threadId: candidate.thread.threadId,
+          title: candidate.thread.title,
+          score: candidate.score,
+          features: candidate.features,
+        }));
+        await appendScoreDebug(this.dataDir, {
+          ts: now.toISOString(),
+          sessionId: session.sessionId,
+          conversationId: session.conversationId,
+          assignedThreadId,
+          bestScore: session.bestScore,
+          secondBestScore: session.secondBestScore,
+          candidates: topCandidates,
+        });
       }
     }
 
@@ -723,15 +921,68 @@ export class AtlasStateManager {
   }
 
   async recordAction(type: UserActionType, details: Record<string, unknown>) {
-    const files = getStateFiles(this.dataDir);
     const action: UserAction = {
       actionId: randomUUID(),
       ts: new Date().toISOString(),
       type,
       details,
     };
-    await fs.mkdir(path.dirname(files.actionsPath), { recursive: true });
-    await fs.appendFile(files.actionsPath, `${JSON.stringify(action)}\n`, 'utf8');
+    await appendTrainingAction(this.dataDir, action);
+    return action;
+  }
+
+  private async writeMoveExamples(
+    session: Session,
+    chosenThreadId: string,
+    actionId: string,
+  ) {
+    const now = new Date();
+    const candidateScores = buildCandidateScores(
+      session,
+      this.threads,
+      now,
+      this.baselineConfig,
+    );
+    const chosen = candidateScores.find(
+      (candidate) => candidate.thread.threadId === chosenThreadId,
+    );
+    const negatives = candidateScores
+      .filter((candidate) => candidate.thread.threadId !== chosenThreadId)
+      .slice(0, 3)
+      .map((candidate) => ({
+        threadHash: hashId(candidate.thread.threadId),
+        score: candidate.score,
+        features: candidate.features,
+      }));
+
+    await appendTrainingExample(this.dataDir, {
+      id: randomUUID(),
+      ts: now.toISOString(),
+      type: 'move_session',
+      actionId,
+      sessionHash: hashId(session.sessionId),
+      chosenThreadHash: hashId(chosenThreadId),
+      chosenScore: chosen?.score,
+      chosenFeatures: chosen?.features ?? emptyFeatures(),
+      negatives,
+      baselineVersion: this.baselineConfig.version,
+    });
+  }
+
+  private async writeMergeExample(
+    sourceThreadId: string,
+    targetThreadId: string,
+    actionId: string,
+  ) {
+    await appendTrainingExample(this.dataDir, {
+      id: randomUUID(),
+      ts: new Date().toISOString(),
+      type: 'merge_threads',
+      actionId,
+      threadAHash: hashId(sourceThreadId),
+      threadBHash: hashId(targetThreadId),
+      baselineVersion: this.baselineConfig.version,
+    });
   }
 
   async moveSession(sessionId: string, threadId: string) {
@@ -742,11 +993,12 @@ export class AtlasStateManager {
     const previousThreadId = session.threadId;
     session.threadId = threadId;
     session.confidence = 1;
-    await this.recordAction('MOVE_SESSION', {
+    const action = await this.recordAction('MOVE_SESSION', {
       sessionId,
       fromThreadId: previousThreadId,
       toThreadId: threadId,
     });
+    await this.writeMoveExamples(session, threadId, action.actionId);
     await this.refreshFromEvents();
   }
 
@@ -806,10 +1058,11 @@ export class AtlasStateManager {
       }
     }
     this.threads = this.threads.filter((thread) => thread.threadId !== sourceThreadId);
-    await this.recordAction('MERGE_THREADS', {
+    const action = await this.recordAction('MERGE_THREADS', {
       sourceThreadId,
       targetThreadId,
     });
+    await this.writeMergeExample(sourceThreadId, targetThreadId, action.actionId);
     await this.refreshFromEvents();
   }
 

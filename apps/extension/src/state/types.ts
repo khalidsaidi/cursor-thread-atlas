@@ -24,7 +24,18 @@ export type Session = {
   titleCandidate: string;
   summary: string;
   threadId?: string;
+  assignedThreadId?: string;
+  assignedScore?: number;
   confidence?: number;
+  bestScore?: number;
+  secondBestScore?: number;
+  scoreFeatures?: {
+    textSim: number;
+    recency: number;
+    fileOverlap: number;
+    sameProject: number;
+    pinned: number;
+  };
   tags?: string[];
   touchedFiles: string[];
 };

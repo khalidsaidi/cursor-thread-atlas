@@ -23,6 +23,12 @@ async function ensureStorageFolders(context: vscode.ExtensionContext) {
   await vscode.workspace.fs.createDirectory(
     vscode.Uri.joinPath(context.globalStorageUri, 'state'),
   );
+  await vscode.workspace.fs.createDirectory(
+    vscode.Uri.joinPath(context.globalStorageUri, 'model'),
+  );
+  await vscode.workspace.fs.createDirectory(
+    vscode.Uri.joinPath(context.globalStorageUri, 'training'),
+  );
 }
 
 async function copyRunnerToGlobalStorage(context: vscode.ExtensionContext) {
@@ -103,8 +109,16 @@ async function areHooksInstalled(hooksPath: string, runnerCommand: string) {
   );
 }
 
-async function writeSimulatedEvents(globalStoragePath: string) {
-  const conversationId = `sim-${Date.now()}`;
+type SimScenario = 'default' | 'cross-repo-auth';
+
+async function appendSimulatedEvents(
+  globalStoragePath: string,
+  conversationId: string,
+  workspaceRoot: string,
+  promptText: string,
+  responseText: string,
+  filePath: string,
+) {
   const threadDir = path.join(globalStoragePath, 'threads', conversationId);
   await fs.mkdir(threadDir, { recursive: true });
   const eventsPath = path.join(threadDir, 'events.jsonl');
@@ -115,10 +129,10 @@ async function writeSimulatedEvents(globalStoragePath: string) {
       ts: new Date(now.getTime()).toISOString(),
       hook_event_name: 'beforeSubmitPrompt',
       conversation_id: conversationId,
-      workspace_roots: [vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''],
+      workspace_roots: [workspaceRoot],
       prompt: {
-        text: 'Simulated prompt: draft a hook installer design.',
-        length: 49,
+        text: promptText,
+        length: promptText.length,
         truncated: false,
       },
     },
@@ -127,9 +141,10 @@ async function writeSimulatedEvents(globalStoragePath: string) {
       ts: new Date(now.getTime() + 1000).toISOString(),
       hook_event_name: 'afterAgentResponse',
       conversation_id: conversationId,
+      workspace_roots: [workspaceRoot],
       response: {
-        text: 'Simulated response: outline chaining strategy and JSONL storage.',
-        length: 70,
+        text: responseText,
+        length: responseText.length,
         truncated: false,
       },
     },
@@ -138,8 +153,9 @@ async function writeSimulatedEvents(globalStoragePath: string) {
       ts: new Date(now.getTime() + 2000).toISOString(),
       hook_event_name: 'afterFileEdit',
       conversation_id: conversationId,
+      workspace_roots: [workspaceRoot],
       file_edit: {
-        file_path: 'apps/extension/src/extension.ts',
+        file_path: filePath,
         edits_count: 1,
         chars_added: 120,
         chars_removed: 20,
@@ -150,13 +166,75 @@ async function writeSimulatedEvents(globalStoragePath: string) {
       ts: new Date(now.getTime() + 3000).toISOString(),
       hook_event_name: 'stop',
       conversation_id: conversationId,
+      workspace_roots: [workspaceRoot],
       status: 'completed',
       loop_count: 2,
     },
   ];
   const lines = events.map((event) => `${JSON.stringify(event)}\n`).join('');
   await fs.appendFile(eventsPath, lines, 'utf8');
-  return conversationId;
+}
+
+async function writeSimulatedEvents(
+  globalStoragePath: string,
+  scenario: SimScenario = 'default',
+): Promise<string[]> {
+  if (scenario === 'cross-repo-auth') {
+    const scenarios = [
+      {
+        root: '/repo-a',
+        prompt: 'Auth refresh bug: investigate token cache retries and reliability.',
+        response:
+          'Auth refresh bug across repos. Focus on token cache, retries, and auth reliability fixes.',
+        file: '/repo-a/src/auth/refresh.ts',
+      },
+      {
+        root: '/repo-b',
+        prompt:
+          'Token cache + retries: align auth refresh behavior for reliability.',
+        response:
+          'Token cache retries for auth refresh reliability. Ensure consistent behavior across repos.',
+        file: '/repo-b/src/auth/token-cache.ts',
+      },
+      {
+        root: '/repo-c',
+        prompt:
+          'Docs: update auth reliability notes for refresh + token cache.',
+        response:
+          'Document auth refresh reliability, token cache retries, and recovery steps.',
+        file: '/repo-c/docs/auth-reliability.md',
+      },
+    ];
+    const conversationIds: string[] = [];
+    for (const scenarioItem of scenarios) {
+      const conversationId = `sim-${scenario}-${Date.now()}-${Math.floor(
+        Math.random() * 1000,
+      )}`;
+      conversationIds.push(conversationId);
+      await appendSimulatedEvents(
+        globalStoragePath,
+        conversationId,
+        scenarioItem.root,
+        scenarioItem.prompt,
+        scenarioItem.response,
+        scenarioItem.file,
+      );
+    }
+    return conversationIds;
+  }
+
+  const conversationId = `sim-${Date.now()}`;
+  const workspaceRoot =
+    vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '/repo-demo';
+  await appendSimulatedEvents(
+    globalStoragePath,
+    conversationId,
+    workspaceRoot,
+    'Simulated prompt: draft a hook installer design.',
+    'Simulated response: outline chaining strategy and JSONL storage.',
+    `${workspaceRoot}/apps/extension/src/extension.ts`,
+  );
+  return [conversationId];
 }
 
 export async function activate(context: vscode.ExtensionContext) {
@@ -370,19 +448,47 @@ export async function activate(context: vscode.ExtensionContext) {
 
   const simulateCommand = vscode.commands.registerCommand(
     'threadAtlas.simulateHooks',
-    async () => {
+    async (scenarioArg?: SimScenario | { scenario?: SimScenario }) => {
       if (context.extensionMode !== vscode.ExtensionMode.Development) {
         vscode.window.showInformationMessage(
           'Thread Atlas: Simulate Hook Payloads is available only in development mode.',
         );
         return;
       }
-      const conversationId = await writeSimulatedEvents(
+      let scenario: SimScenario | undefined;
+      if (typeof scenarioArg === 'string') {
+        scenario = scenarioArg;
+      } else if (scenarioArg && typeof scenarioArg === 'object') {
+        scenario = scenarioArg.scenario;
+      }
+      if (!scenario) {
+        const scenarioPick = await vscode.window.showQuickPick(
+          [
+            {
+              label: 'Default',
+              description: 'Single session in current workspace',
+              scenario: 'default',
+            },
+            {
+              label: 'Cross-repo auth',
+              description: 'Three repos, one auth reliability topic',
+              scenario: 'cross-repo-auth',
+            },
+          ],
+          { placeHolder: 'Select a simulation scenario' },
+        );
+        if (!scenarioPick) {
+          return;
+        }
+        scenario = scenarioPick.scenario as SimScenario;
+      }
+      const conversationIds = await writeSimulatedEvents(
         context.globalStorageUri.fsPath,
+        scenario,
       );
       await refreshState();
       vscode.window.showInformationMessage(
-        `Simulated hook events written for ${conversationId}.`,
+        `Simulated hook events written for ${conversationIds.join(', ')}.`,
       );
     },
   );
@@ -431,7 +537,8 @@ export async function activate(context: vscode.ExtensionContext) {
       if (!thread) {
         return;
       }
-      await vscode.env.clipboard.writeText(buildResumeText(thread));
+      const sessions = stateManager.getSessionsForThread(thread.threadId);
+      await vscode.env.clipboard.writeText(buildResumeText(thread, sessions));
       vscode.window.showInformationMessage('Thread resume copied to clipboard.');
     },
   );
