@@ -16,3 +16,4 @@
 - 2026-02-02: Added diagnostic report, link-gate guardrails, negative threading tests, and GP governance hardening.
 - 2026-02-02: Expanded diagnostic report (hooks/chains), added model lock/reset controls, updated install checklist, and added VSIX packaging script.
 - 2026-02-02: Added candidate model workflow, self-check command, and user guide documentation.
+- 2026-02-02: Added internal self-check logging, expanded diagnostics redaction, and candidate model controls.
