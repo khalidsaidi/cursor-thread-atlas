@@ -66,6 +66,14 @@ function buildRunnerCommand(nodePath: string, runnerPath: string, dataDir: strin
   return `"${nodePath}" "${runnerPath}" --data-dir "${dataDir}"`;
 }
 
+function buildWslRunnerCommand(
+  linuxNodePath: string,
+  linuxRunnerPath: string,
+  dataDir: string,
+) {
+  return `cmd /c "wsl.exe" -e "${linuxNodePath}" "${linuxRunnerPath}" --data-dir "${dataDir}"`;
+}
+
 type BaselineConfig = {
   version: number;
   threshold: number;
@@ -1032,6 +1040,14 @@ export async function activate(context: vscode.ExtensionContext) {
     runnerPath,
     context.globalStorageUri.fsPath,
   );
+  const isWslRemote = (vscode.env.remoteName ?? '').startsWith('wsl');
+  const wslRunnerCommand = isWslRemote
+    ? buildWslRunnerCommand(
+        process.execPath,
+        runnerPath,
+        context.globalStorageUri.fsPath,
+      )
+    : runnerCommand;
   let hooksTargets = await resolveHooksTargets();
   let hooksPath = hooksTargets.primary;
   let extraHooksTargets: string[] = [];
@@ -1096,13 +1112,16 @@ export async function activate(context: vscode.ExtensionContext) {
       };
     }
 
-    const anyInstalled = hookConfigs.some(({ config }) => {
+    const anyInstalled = hookConfigs.some(({ config, target }) => {
       if (!config.raw) {
         return false;
       }
       const hooksRoot = config.hooksRoot as Record<string, unknown>;
+      const expectedCommand = extraHooksTargets.includes(target)
+        ? wslRunnerCommand
+        : runnerCommand;
       return HOOK_EVENTS.every((eventName) =>
-        extractCommands(hooksRoot[eventName]).includes(runnerCommand),
+        extractCommands(hooksRoot[eventName]).includes(expectedCommand),
       );
     });
 
@@ -1281,10 +1300,13 @@ export async function activate(context: vscode.ExtensionContext) {
             await backupHooksFile(target);
           }
 
+          const expectedCommand = extraHooksTargets.includes(target)
+            ? wslRunnerCommand
+            : runnerCommand;
           await installHooks({
             hooksPath: target,
             dataDir: context.globalStorageUri.fsPath,
-            runnerCommand,
+            runnerCommand: expectedCommand,
           });
           installedPaths.push(target);
         }
@@ -1322,10 +1344,13 @@ export async function activate(context: vscode.ExtensionContext) {
           new Set([...hooksTargets.targets, ...extraHooksTargets, ...workspaceTargets]),
         );
         for (const target of targets) {
+          const expectedCommand = extraHooksTargets.includes(target)
+            ? wslRunnerCommand
+            : runnerCommand;
           await uninstallHooks({
             hooksPath: target,
             dataDir: context.globalStorageUri.fsPath,
-            runnerCommand,
+            runnerCommand: expectedCommand,
           });
         }
         setupRecord.restartRequired = false;
@@ -1766,7 +1791,10 @@ export async function activate(context: vscode.ExtensionContext) {
     'threadAtlas.diagnosticReport',
     async () => {
       const hooksConfig = await readHooksConfig(hooksPath);
-      const hookStatus = summarizeHookStatus(hooksConfig.hooksRoot, runnerCommand);
+      const expectedCommand = extraHooksTargets.includes(hooksPath)
+        ? wslRunnerCommand
+        : runnerCommand;
+      const hookStatus = summarizeHookStatus(hooksConfig.hooksRoot, expectedCommand);
       const hooksLocation = getHooksLocationLabel(hooksPath);
       const hookChainsPath = path.join(
         context.globalStorageUri.fsPath,
@@ -1857,6 +1885,7 @@ export async function activate(context: vscode.ExtensionContext) {
         `Hooks file present: ${hooksRaw ? 'yes' : 'no'}`,
         `Hook chains path: ${hookChainsPath}`,
         `Runner command: ${runnerCommand}`,
+        `WSL runner command: ${wslRunnerCommand}`,
         `Node path: ${process.execPath}`,
         `Runner path: ${runnerPath || 'n/a'}`,
         `THREAD_ATLAS_DATA_DIR: ${process.env.THREAD_ATLAS_DATA_DIR ?? 'unset'}`,
