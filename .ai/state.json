@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
-  "phase": "Phase 3",
-  "status": "threads-mvp-acceptance",
-  "notes": "Baseline threading configurable with score debug + training outputs; cross-repo simulation scenario + acceptance test passing.",
+  "phase": "Phase 5",
+  "status": "gp-learning-initial",
+  "notes": "GP engine + learned threading command scaffolded; threading mode setting and explainability hook added.",
   "updatedAt": "2026-02-02"
 }
