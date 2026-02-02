@@ -64,6 +64,16 @@ export type ModelStatus = {
     baselineAccuracy?: number;
     trainingExamplesCount?: number;
     pairwiseExamplesCount?: number;
+    nodeCount?: number;
+    runtimeMs?: number;
+  };
+  candidate?: {
+    accepted: boolean;
+    trainedAt?: string;
+    holdoutAccuracy?: number;
+    baselineAccuracy?: number;
+    nodeCount?: number;
+    runtimeMs?: number;
   };
 };
 
@@ -77,6 +87,9 @@ export async function openThreadDetailPanel(
   onViewFormula?: () => Promise<void>,
   onToggleLock?: () => Promise<void>,
   onResetModel?: () => Promise<void>,
+  onViewCandidate?: () => Promise<void>,
+  onActivateCandidate?: () => Promise<void>,
+  onDiscardCandidate?: () => Promise<void>,
   modelStatus?: ModelStatus,
 ) {
   const panel = vscode.window.createWebviewPanel(
@@ -113,11 +126,7 @@ export async function openThreadDetailPanel(
     .join('');
 
   const learnedStatus = modelStatus?.learned;
-  const learnedLine = learnedStatus
-    ? `Learned: ${learnedStatus.accepted ? 'Accepted' : 'Not accepted'}${
-        learnedStatus.trainedAt ? ` • ${escapeHtml(learnedStatus.trainedAt)}` : ''
-      } • Holdout ${learnedStatus.holdoutAccuracy?.toFixed?.(2) ?? 'n/a'}`
-    : 'Learned: Not trained';
+  const candidateStatus = modelStatus?.candidate;
   const lockLine = `Model locked: ${modelStatus?.lockEnabled ? 'Yes' : 'No'}`;
   const lockLabel = modelStatus?.lockEnabled ? 'Unlock Model' : 'Lock Model';
 
@@ -201,6 +210,32 @@ export async function openThreadDetailPanel(
             display: flex;
             gap: 12px;
           }
+          .model-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 12px;
+            margin-top: 12px;
+          }
+          .model-card {
+            border: 1px solid var(--vscode-editorWidget-border);
+            border-radius: 8px;
+            padding: 12px;
+          }
+          .model-title {
+            font-weight: 600;
+            margin-bottom: 6px;
+          }
+          .model-line {
+            font-size: 12px;
+            color: var(--vscode-descriptionForeground);
+            margin-bottom: 4px;
+          }
+          .model-actions {
+            margin-top: 12px;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+          }
           button {
             background: var(--vscode-button-background);
             color: var(--vscode-button-foreground);
@@ -238,10 +273,47 @@ export async function openThreadDetailPanel(
             Mode: ${escapeHtml(modelStatus?.mode ?? 'baseline')}
           </div>
           <div class="summary">
-            ${learnedLine}
-          </div>
-          <div class="summary">
             ${lockLine}
+          </div>
+          <div class="model-grid">
+            <div class="model-card">
+              <div class="model-title">Learned</div>
+              <div class="model-line">Status: ${
+                learnedStatus
+                  ? learnedStatus.accepted
+                    ? 'Accepted'
+                    : 'Not accepted'
+                  : 'Not trained'
+              }</div>
+              <div class="model-line">Holdout: ${
+                learnedStatus?.holdoutAccuracy?.toFixed?.(2) ?? 'n/a'
+              }</div>
+              <div class="model-line">Nodes: ${
+                learnedStatus?.nodeCount ?? 'n/a'
+              }</div>
+              <div class="model-line">Runtime (ms): ${
+                learnedStatus?.runtimeMs ?? 'n/a'
+              }</div>
+            </div>
+            <div class="model-card">
+              <div class="model-title">Candidate</div>
+              <div class="model-line">Status: ${
+                candidateStatus
+                  ? candidateStatus.accepted
+                    ? 'Accepted'
+                    : 'Not accepted'
+                  : 'None'
+              }</div>
+              <div class="model-line">Holdout: ${
+                candidateStatus?.holdoutAccuracy?.toFixed?.(2) ?? 'n/a'
+              }</div>
+              <div class="model-line">Nodes: ${
+                candidateStatus?.nodeCount ?? 'n/a'
+              }</div>
+              <div class="model-line">Runtime (ms): ${
+                candidateStatus?.runtimeMs ?? 'n/a'
+              }</div>
+            </div>
           </div>
           ${
             learnedStatus
@@ -252,9 +324,12 @@ export async function openThreadDetailPanel(
                 } pairwise</div>`
               : ''
           }
-          <div class="actions">
+          <div class="model-actions">
             <button id="lock" class="secondary">${lockLabel}</button>
             <button id="reset" class="secondary">Reset Learned Model</button>
+            <button id="candidate-view" class="secondary">View Candidate</button>
+            <button id="candidate-activate" class="secondary">Activate Candidate</button>
+            <button id="candidate-discard" class="secondary">Discard Candidate</button>
           </div>
         </div>
         <div class="section">
@@ -288,6 +363,15 @@ export async function openThreadDetailPanel(
           document.getElementById('reset').addEventListener('click', () => {
             vscode.postMessage({ command: 'reset' });
           });
+          document.getElementById('candidate-view').addEventListener('click', () => {
+            vscode.postMessage({ command: 'candidateView' });
+          });
+          document.getElementById('candidate-activate').addEventListener('click', () => {
+            vscode.postMessage({ command: 'candidateActivate' });
+          });
+          document.getElementById('candidate-discard').addEventListener('click', () => {
+            vscode.postMessage({ command: 'candidateDiscard' });
+          });
           document.getElementById('refresh').addEventListener('click', () => {
             vscode.postMessage({ command: 'refresh' });
           });
@@ -312,6 +396,9 @@ export async function openThreadDetailPanel(
         onViewFormula,
         onToggleLock,
         onResetModel,
+        onViewCandidate,
+        onActivateCandidate,
+        onDiscardCandidate,
         modelStatus,
       );
     }
@@ -332,6 +419,15 @@ export async function openThreadDetailPanel(
     }
     if (message?.command === 'reset' && onResetModel) {
       await onResetModel();
+    }
+    if (message?.command === 'candidateView' && onViewCandidate) {
+      await onViewCandidate();
+    }
+    if (message?.command === 'candidateActivate' && onActivateCandidate) {
+      await onActivateCandidate();
+    }
+    if (message?.command === 'candidateDiscard' && onDiscardCandidate) {
+      await onDiscardCandidate();
     }
   });
 }

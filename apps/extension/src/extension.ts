@@ -139,6 +139,25 @@ async function loadGpModel(dataDir: string): Promise<GpModel | null> {
   }
 }
 
+async function loadCandidateModel(dataDir: string): Promise<GpModel | null> {
+  const modelPath = path.join(dataDir, 'model', 'gp-candidate.json');
+  try {
+    const raw = await fs.readFile(modelPath, 'utf8');
+    const parsed = JSON.parse(raw) as GpModel;
+    if (!parsed || typeof parsed !== 'object' || !parsed.program) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function writeModelFile(modelPath: string, model: GpModel) {
+  await fs.mkdir(path.dirname(modelPath), { recursive: true });
+  await fs.writeFile(modelPath, JSON.stringify(model, null, 2), 'utf8');
+}
+
 function buildLearnedScorer(model: GpModel) {
   return (features: FeatureVector) => {
     const score = evaluateProgram(model.program, features);
@@ -610,6 +629,7 @@ export async function activate(context: vscode.ExtensionContext) {
     context.globalStorageUri.fsPath,
   );
   let learnedModel = await loadGpModel(context.globalStorageUri.fsPath);
+  let candidateModel = await loadCandidateModel(context.globalStorageUri.fsPath);
   if (learnedModel?.metrics.accepted) {
     stateManager.setLearnedScorer(buildLearnedScorer(learnedModel));
   }
@@ -890,12 +910,12 @@ export async function activate(context: vscode.ExtensionContext) {
       const lockEnabled = vscode.workspace
         .getConfiguration('threadAtlas')
         .get<boolean>('threading.lockLearnedModel', false);
-      if (lockEnabled && learnedModel) {
-        vscode.window.showWarningMessage(
-          'Thread Atlas: Learned model is locked. Unlock it to retrain or replace.',
-        );
-        return;
-      }
+      const useCandidate = lockEnabled && Boolean(learnedModel);
+      const candidatePath = path.join(
+        context.globalStorageUri.fsPath,
+        'model',
+        'gp-candidate.json',
+      );
       const result = await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
@@ -914,6 +934,7 @@ export async function activate(context: vscode.ExtensionContext) {
             minPairwise: 200,
             holdoutFraction: 0.2,
             acceptanceMargin: 0.02,
+            outputPath: useCandidate ? candidatePath : undefined,
           }),
       );
 
@@ -921,6 +942,28 @@ export async function activate(context: vscode.ExtensionContext) {
         vscode.window.showWarningMessage(
           `Thread Atlas: ${result.reason ?? 'Training not ready yet.'}`,
         );
+        return;
+      }
+
+      if (useCandidate) {
+        candidateModel = result.model;
+        const choice = await vscode.window.showInformationMessage(
+          'Thread Atlas: Candidate model saved.',
+          'Compare',
+          'Activate',
+          'Discard',
+        );
+        if (choice === 'Compare') {
+          await vscode.commands.executeCommand('threadAtlas.viewCandidateModel');
+        } else if (choice === 'Activate') {
+          await vscode.commands.executeCommand(
+            'threadAtlas.activateCandidateModel',
+          );
+        } else if (choice === 'Discard') {
+          await vscode.commands.executeCommand(
+            'threadAtlas.discardCandidateModel',
+          );
+        }
         return;
       }
 
@@ -981,6 +1024,112 @@ export async function activate(context: vscode.ExtensionContext) {
       await vscode.env.clipboard.writeText(learnedModel.expression);
       vscode.window.showInformationMessage(
         'Thread Atlas: Learned formula copied to clipboard.',
+      );
+    },
+  );
+
+  const viewCandidateModelCommand = vscode.commands.registerCommand(
+    'threadAtlas.viewCandidateModel',
+    async () => {
+      if (!candidateModel) {
+        vscode.window.showInformationMessage(
+          'Thread Atlas: No candidate model found.',
+        );
+        return;
+      }
+      outputChannel.clear();
+      outputChannel.appendLine('Candidate Threading Model');
+      outputChannel.appendLine(`Trained At: ${candidateModel.trainedAt}`);
+      outputChannel.appendLine(`Accepted: ${candidateModel.metrics.accepted}`);
+      outputChannel.appendLine(
+        `Holdout: ${candidateModel.metrics.holdoutAccuracy.toFixed(2)}`,
+      );
+      outputChannel.appendLine(
+        `Baseline: ${candidateModel.metrics.baselineAccuracy.toFixed(2)}`,
+      );
+      outputChannel.appendLine(`Nodes: ${candidateModel.nodeCount}`);
+      outputChannel.appendLine(
+        `Runtime (ms): ${candidateModel.metrics.runtimeMs ?? 'n/a'}`,
+      );
+      outputChannel.appendLine(`Expression: ${candidateModel.expression}`);
+      outputChannel.show(true);
+      await vscode.env.clipboard.writeText(candidateModel.expression);
+      vscode.window.showInformationMessage(
+        'Thread Atlas: Candidate model formula copied to clipboard.',
+      );
+    },
+  );
+
+  const activateCandidateModelCommand = vscode.commands.registerCommand(
+    'threadAtlas.activateCandidateModel',
+    async () => {
+      if (!candidateModel) {
+        vscode.window.showInformationMessage(
+          'Thread Atlas: No candidate model found.',
+        );
+        return;
+      }
+      const lockEnabled = vscode.workspace
+        .getConfiguration('threadAtlas')
+        .get<boolean>('threading.lockLearnedModel', false);
+      if (lockEnabled) {
+        vscode.window.showWarningMessage(
+          'Thread Atlas: Unlock the learned model before activating a candidate.',
+        );
+        return;
+      }
+      const candidate = candidateModel;
+      const modelPath = path.join(
+        context.globalStorageUri.fsPath,
+        'model',
+        'gp-model.json',
+      );
+      await writeModelFile(modelPath, candidate);
+      const candidatePath = path.join(
+        context.globalStorageUri.fsPath,
+        'model',
+        'gp-candidate.json',
+      );
+      try {
+        await fs.unlink(candidatePath);
+      } catch {
+        // ignore
+      }
+      learnedModel = candidate;
+      candidateModel = null;
+      stateManager.setLearnedScorer(buildLearnedScorer(candidate));
+      await vscode.workspace
+        .getConfiguration('threadAtlas')
+        .update('threading.mode', 'learned', vscode.ConfigurationTarget.Global);
+      await refreshState();
+      if (!candidate.metrics.accepted) {
+        vscode.window.showWarningMessage(
+          'Thread Atlas: Candidate model activated, but it did not beat baseline.',
+        );
+        return;
+      }
+      vscode.window.showInformationMessage(
+        'Thread Atlas: Candidate model activated.',
+      );
+    },
+  );
+
+  const discardCandidateModelCommand = vscode.commands.registerCommand(
+    'threadAtlas.discardCandidateModel',
+    async () => {
+      const candidatePath = path.join(
+        context.globalStorageUri.fsPath,
+        'model',
+        'gp-candidate.json',
+      );
+      try {
+        await fs.unlink(candidatePath);
+      } catch {
+        // ignore
+      }
+      candidateModel = null;
+      vscode.window.showInformationMessage(
+        'Thread Atlas: Candidate model discarded.',
       );
     },
   );
@@ -1175,6 +1324,93 @@ export async function activate(context: vscode.ExtensionContext) {
     },
   );
 
+  const selfCheckCommand = vscode.commands.registerCommand(
+    'threadAtlas.selfCheck',
+    async () => {
+      const lines: string[] = [];
+      const runnerTarget = path.join(
+        context.globalStorageUri.fsPath,
+        'bin',
+        'thread-atlas-hook.mjs',
+      );
+      let runnerOk = false;
+      try {
+        await fs.stat(runnerTarget);
+        runnerOk = true;
+        lines.push(`Runner exists: yes (${runnerTarget})`);
+      } catch (error) {
+        lines.push(
+          `Runner exists: no (${error instanceof Error ? error.message : String(error)})`,
+        );
+      }
+
+      const conversationId = `self-check-${Date.now()}`;
+      const threadDir = path.join(
+        context.globalStorageUri.fsPath,
+        'threads',
+        conversationId,
+      );
+      const eventsPath = path.join(threadDir, 'events.jsonl');
+      const now = new Date();
+      const promptText = 'Thread Atlas self-check event.';
+      let appendOk = false;
+      try {
+        await fs.mkdir(threadDir, { recursive: true });
+        const events = [
+          {
+            id: `${conversationId}-1`,
+            ts: now.toISOString(),
+            hook_event_name: 'beforeSubmitPrompt',
+            conversation_id: conversationId,
+            workspace_roots: [],
+            prompt: {
+              text: promptText,
+              length: promptText.length,
+              truncated: false,
+            },
+          },
+          {
+            id: `${conversationId}-2`,
+            ts: new Date(now.getTime() + 1000).toISOString(),
+            hook_event_name: 'stop',
+            conversation_id: conversationId,
+            workspace_roots: [],
+            status: 'completed',
+            loop_count: 0,
+          },
+        ];
+        await fs.appendFile(
+          eventsPath,
+          events.map((event) => `${JSON.stringify(event)}\n`).join(''),
+          'utf8',
+        );
+        appendOk = true;
+        lines.push(`JSONL append: ok (${eventsPath})`);
+      } catch (error) {
+        lines.push(
+          `JSONL append: failed (${error instanceof Error ? error.message : String(error)})`,
+        );
+      }
+
+      try {
+        await refreshState();
+        lines.push('Tree refresh: ok');
+      } catch (error) {
+        lines.push(
+          `Tree refresh: failed (${error instanceof Error ? error.message : String(error)})`,
+        );
+      }
+
+      outputChannel.clear();
+      outputChannel.appendLine('Thread Atlas Self Check');
+      outputChannel.appendLine(lines.join('\n'));
+      outputChannel.show(true);
+      vscode.window.showInformationMessage(
+        `Thread Atlas self-check ${runnerOk && appendOk ? 'passed' : 'completed with issues'}.`,
+      );
+    },
+  );
+
   const openThreadDetailsCommand = vscode.commands.registerCommand(
     'threadAtlas.openThreadDetails',
     async (threadId?: string) => {
@@ -1204,10 +1440,22 @@ export async function activate(context: vscode.ExtensionContext) {
               trainedAt: learnedModel.trainedAt,
               holdoutAccuracy: learnedModel.metrics.holdoutAccuracy,
               baselineAccuracy: learnedModel.metrics.baselineAccuracy,
+              nodeCount: learnedModel.nodeCount,
+              runtimeMs: learnedModel.metrics.runtimeMs,
               trainingExamplesCount:
                 learnedModel.metrics.trainingExamplesCount ?? trainingStats.examples,
               pairwiseExamplesCount:
                 learnedModel.metrics.pairwiseCountTrain ?? trainingStats.pairwise,
+            }
+          : undefined,
+        candidate: candidateModel
+          ? {
+              accepted: candidateModel.metrics.accepted,
+              trainedAt: candidateModel.trainedAt,
+              holdoutAccuracy: candidateModel.metrics.holdoutAccuracy,
+              baselineAccuracy: candidateModel.metrics.baselineAccuracy,
+              nodeCount: candidateModel.nodeCount,
+              runtimeMs: candidateModel.metrics.runtimeMs,
             }
           : undefined,
       };
@@ -1232,6 +1480,12 @@ export async function activate(context: vscode.ExtensionContext) {
         await vscode.commands.executeCommand('threadAtlas.toggleModelLock');
       }, async () => {
         await vscode.commands.executeCommand('threadAtlas.resetLearnedModel');
+      }, async () => {
+        await vscode.commands.executeCommand('threadAtlas.viewCandidateModel');
+      }, async () => {
+        await vscode.commands.executeCommand('threadAtlas.activateCandidateModel');
+      }, async () => {
+        await vscode.commands.executeCommand('threadAtlas.discardCandidateModel');
       }, modelStatus);
     },
   );
@@ -1514,9 +1768,13 @@ export async function activate(context: vscode.ExtensionContext) {
     improveThreadingCommand,
     revertThreadingCommand,
     viewLearnedFormulaCommand,
+    viewCandidateModelCommand,
+    activateCandidateModelCommand,
+    discardCandidateModelCommand,
     toggleModelLockCommand,
     resetLearnedModelCommand,
     diagnosticReportCommand,
+    selfCheckCommand,
     openThreadDetailsCommand,
     explainThreadCommand,
     openSessionDetailsCommand,

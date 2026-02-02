@@ -45,6 +45,7 @@ export type TrainOptions = {
   minPairwise: number;
   holdoutFraction: number;
   acceptanceMargin: number;
+  outputPath?: string;
 };
 
 export type TrainingStats = {
@@ -424,7 +425,8 @@ export async function trainGpModel(
     },
   };
 
-  const modelPath = path.join(dataDir, 'model', 'gp-model.json');
+  const modelPath =
+    options.outputPath ?? path.join(dataDir, 'model', 'gp-model.json');
   await fs.mkdir(path.dirname(modelPath), { recursive: true });
   await fs.writeFile(modelPath, JSON.stringify(model, null, 2), 'utf8');
   return { model, stats };

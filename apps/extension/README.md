@@ -1,71 +1,61 @@
-# cursor-thread-atlas README
+# Cursor Thread Atlas
 
-This is the README for your extension "cursor-thread-atlas". After writing up a brief description, we recommend including the following sections.
+Turn every Cursor chat into a cross-repo thread you can resume anytime.
 
-## Features
+## User Guide
 
-Describe specific features of your extension including screenshots of your extension in action. Image paths are relative to this README file.
+### What it captures
+- Hook events: `beforeSubmitPrompt`, `afterAgentResponse`, `afterFileEdit`, `stop`.
+- Truncated prompt/response text (default 4k chars) + lengths.
+- File paths and edit counts (no old/new content stored).
+- Session and thread metadata (timestamps, project roots, summaries).
 
-For example if there is an image subfolder under your extension project workspace:
+### What it does NOT capture
+- No full file diffs or raw file contents.
+- No shell history or terminal output.
+- No cloud sync unless explicitly enabled (local-first default).
 
-\!\[feature X\]\(images/feature-x.png\)
+### Install hooks (global)
+1) Open Command Palette
+2) Run **Thread Atlas: Install Hooks (Global)**
+3) Restart Cursor
+4) Run **Thread Atlas: Diagnostic Report** to confirm hooks are installed
 
-> Tip: Many popular extensions utilize animations. This is an excellent way to show off your extension! We recommend short, focused animations that are easy to follow.
+### How threads work
+- A **Session** groups hook events for a single conversation.
+- A **Thread** can include sessions across multiple projects.
+- Threads are assigned with a baseline scorer (text similarity, recency, file overlap, pin, etc.).
+- If confidence is low, the UI hints: "Multiple possible threads".
 
-## Requirements
+### Correct threads
+Manual actions improve quality and create training examples:
+- **Move Session** to another thread
+- **Merge Threads**
+- **Rename**, **Pin**, **Pause**, **Mark Done**
 
-If you have any requirements or dependencies, add a section describing those and how to install and configure them.
+### Learning (local only)
+- Learning uses your corrections to evolve a scoring formula locally.
+- Baseline remains the safe fallback.
+- Use **Improve Threading (Learn)** when you have enough corrections.
+- You can **Lock** the model to prevent replacement and review a candidate model.
 
-## Extension Settings
+### Disable / uninstall / delete data
+- Run **Thread Atlas: Uninstall Hooks** to remove hooks.
+- Disable the extension to stop all processing.
+- Delete local data in your extension global storage directory to wipe state.
 
-Include if your extension adds any VS Code settings through the `contributes.configuration` extension point.
+## Key Commands
+- Thread Atlas: Install Hooks (Global)
+- Thread Atlas: Diagnostic Report
+- Thread Atlas: Improve Threading (Learn)
+- Thread Atlas: Revert to Baseline
+- Thread Atlas: Self Check
 
-For example:
-
-This extension contributes the following settings:
-
-* `myExtension.enable`: Enable/disable this extension.
-* `myExtension.thing`: Set to `blah` to do something.
-
-## Known Issues
-
-Calling out known issues can help limit users opening duplicate issues against your extension.
+## Settings
+- `threadAtlas.threading.mode`: `baseline` or `learned`
+- `threadAtlas.threading.lockLearnedModel`: prevent replacing the learned model
 
 ## Release Notes
 
-Users appreciate release notes as you update your extension.
-
-### 1.0.0
-
-Initial release of ...
-
-### 1.0.1
-
-Fixed issue #.
-
-### 1.1.0
-
-Added features X, Y, and Z.
-
----
-
-## Following extension guidelines
-
-Ensure that you've read through the extensions guidelines and follow the best practices for creating your extension.
-
-* [Extension Guidelines](https://code.visualstudio.com/api/references/extension-guidelines)
-
-## Working with Markdown
-
-You can author your README using Visual Studio Code. Here are some useful editor keyboard shortcuts:
-
-* Split the editor (`Cmd+\` on macOS or `Ctrl+\` on Windows and Linux).
-* Toggle preview (`Shift+Cmd+V` on macOS or `Shift+Ctrl+V` on Windows and Linux).
-* Press `Ctrl+Space` (Windows, Linux, macOS) to see a list of Markdown snippets.
-
-## For more information
-
-* [Visual Studio Code's Markdown Support](http://code.visualstudio.com/docs/languages/markdown)
-* [Markdown Syntax Reference](https://help.github.com/articles/markdown-basics/)
-
-**Enjoy!**
+### 0.0.1
+- Initial scaffold + hooks ingestion + cross-project threading MVP.
