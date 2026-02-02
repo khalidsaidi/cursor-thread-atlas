@@ -22,6 +22,9 @@
     "onCommand:threadAtlas.uninstallHooks",
     "onCommand:threadAtlas.openAuditLog",
     "onCommand:threadAtlas.refresh",
+    "onCommand:threadAtlas.restartCursor",
+    "onCommand:threadAtlas.openPrivacy",
+    "onCommand:threadAtlas.verifySetup",
     "onCommand:threadAtlas.simulateHooks",
     "onCommand:threadAtlas.openThreads",
     "onCommand:threadAtlas.openThreadDetails",
@@ -86,6 +89,18 @@
       {
         "command": "threadAtlas.refresh",
         "title": "Thread Atlas: Refresh"
+      },
+      {
+        "command": "threadAtlas.restartCursor",
+        "title": "Thread Atlas: Restart Cursor"
+      },
+      {
+        "command": "threadAtlas.openPrivacy",
+        "title": "Thread Atlas: Privacy / What’s Captured"
+      },
+      {
+        "command": "threadAtlas.verifySetup",
+        "title": "Thread Atlas: Verify Setup"
       },
       {
         "command": "threadAtlas.simulateHooks",

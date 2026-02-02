@@ -8,7 +8,19 @@ import type { AtlasStateManager } from '../state/atlasState';
 
 const MAX_AUDIT_EVENTS = 50;
 
-type AtlasNodeKind = 'root' | 'thread' | 'session' | 'event';
+export type SetupState =
+  | 'NOT_ENABLED'
+  | 'NEED_RESTART'
+  | 'WAITING_FOR_FIRST_EVENT'
+  | 'READY'
+  | 'ERROR';
+
+export type SetupInfo = {
+  state: SetupState;
+  message?: string;
+};
+
+type AtlasNodeKind = 'root' | 'thread' | 'session' | 'event' | 'setup';
 
 type LoggedEvent = NormalizedHookEvent;
 
@@ -160,6 +172,7 @@ export class ThreadAtlasTreeProvider
 {
   private readonly emitter = new vscode.EventEmitter<AtlasNode | undefined>();
   readonly onDidChangeTreeData = this.emitter.event;
+  private setupInfo: SetupInfo = { state: 'NOT_ENABLED' };
 
   constructor(
     private readonly globalStoragePath: string,
@@ -167,13 +180,35 @@ export class ThreadAtlasTreeProvider
     private readonly stateManager: AtlasStateManager,
   ) {}
 
+  setSetupInfo(info: SetupInfo) {
+    this.setupInfo = info;
+    this.refresh();
+  }
+
   refresh() {
     this.emitter.fire(undefined);
   }
 
   async getChildren(element?: AtlasNode): Promise<AtlasNode[]> {
     if (!element) {
-      return [
+      const nodes: AtlasNode[] = [];
+      if (this.setupInfo.state !== 'READY') {
+        const label =
+          this.setupInfo.state === 'ERROR'
+            ? 'Setup: Action needed'
+            : 'Setup';
+        nodes.push(
+          new AtlasNode(label, 'root', {
+            icon: new vscode.ThemeIcon(
+              this.setupInfo.state === 'ERROR' ? 'error' : 'info',
+            ),
+            description: this.setupInfo.message,
+            collapsible: vscode.TreeItemCollapsibleState.Expanded,
+            contextValue: 'threadAtlas.setupRoot',
+          }),
+        );
+      }
+      nodes.push(
         new AtlasNode('Threads', 'root', {
           icon: new vscode.ThemeIcon('list-unordered'),
           collapsible: vscode.TreeItemCollapsibleState.Collapsed,
@@ -183,6 +218,119 @@ export class ThreadAtlasTreeProvider
           icon: new vscode.ThemeIcon('book'),
           collapsible: vscode.TreeItemCollapsibleState.Collapsed,
           contextValue: 'threadAtlas.root',
+        }),
+      );
+      return nodes;
+    }
+
+    const labelText =
+      typeof element.label === 'string'
+        ? element.label
+        : element.label?.toString() ?? '';
+    if (element.kind === 'root' && labelText.startsWith('Setup')) {
+      const steps: AtlasNode[] = [];
+      const enableDone =
+        this.setupInfo.state !== 'NOT_ENABLED' && this.setupInfo.state !== 'ERROR';
+      const restartNeeded =
+        this.setupInfo.state === 'NEED_RESTART' ||
+        this.setupInfo.state === 'WAITING_FOR_FIRST_EVENT';
+      const waiting = this.setupInfo.state === 'WAITING_FOR_FIRST_EVENT';
+
+      steps.push(
+        new AtlasNode('Step 1: Enable tracking', 'setup', {
+          description: enableDone ? 'Done' : 'Click to enable',
+          icon: new vscode.ThemeIcon(enableDone ? 'check' : 'circle-large-outline'),
+          command: {
+            title: 'Enable Tracking',
+            command: 'threadAtlas.installHooks',
+          },
+        }),
+      );
+      steps.push(
+        new AtlasNode('Step 2: Restart Cursor', 'setup', {
+          description: restartNeeded ? 'Click to restart' : 'After enabling',
+          icon: new vscode.ThemeIcon(
+            restartNeeded ? 'refresh' : 'circle-large-outline',
+          ),
+          command: restartNeeded
+            ? { title: 'Restart', command: 'threadAtlas.restartCursor' }
+            : undefined,
+        }),
+      );
+      steps.push(
+        new AtlasNode('Step 3: Waiting for first session…', 'setup', {
+          description: waiting ? 'Listening for events' : 'Complete after restart',
+          icon: new vscode.ThemeIcon(waiting ? 'sync~spin' : 'circle-large-outline'),
+        }),
+      );
+
+      steps.push(
+        new AtlasNode('Verify setup', 'setup', {
+          description: 'Runs a quick self-check',
+          icon: new vscode.ThemeIcon('beaker'),
+          command: {
+            title: 'Verify setup',
+            command: 'threadAtlas.verifySetup',
+          },
+        }),
+      );
+
+      steps.push(
+        new AtlasNode('Privacy / what’s captured', 'setup', {
+          description: 'Read the data capture summary',
+          icon: new vscode.ThemeIcon('shield'),
+          command: {
+            title: 'Open privacy info',
+            command: 'threadAtlas.openPrivacy',
+          },
+        }),
+      );
+
+      steps.push(
+        new AtlasNode('Advanced', 'root', {
+          icon: new vscode.ThemeIcon('tools'),
+          collapsible: vscode.TreeItemCollapsibleState.Collapsed,
+          contextValue: 'threadAtlas.advancedRoot',
+        }),
+      );
+
+      if (this.setupInfo.state === 'ERROR' && this.setupInfo.message) {
+        steps.unshift(
+          new AtlasNode(`Setup error: ${this.setupInfo.message}`, 'setup', {
+            icon: new vscode.ThemeIcon('error'),
+            tooltip: this.setupInfo.message,
+          }),
+        );
+      }
+
+      return steps;
+    }
+
+    if (element.kind === 'root' && element.label === 'Advanced') {
+      return [
+        new AtlasNode('Run Diagnostic Report', 'setup', {
+          description: 'Copy a full setup report',
+          icon: new vscode.ThemeIcon('output'),
+          command: {
+            title: 'Diagnostic Report',
+            command: 'threadAtlas.diagnosticReport',
+          },
+        }),
+        new AtlasNode('Self Check', 'setup', {
+          description: 'Runs internal setup verification',
+          icon: new vscode.ThemeIcon('beaker'),
+          command: {
+            title: 'Self Check',
+            command: 'threadAtlas.selfCheck',
+          },
+        }),
+        new AtlasNode('Uninstall Hooks', 'setup', {
+          description: 'Remove hooks from Cursor',
+          icon: new vscode.ThemeIcon('trash'),
+          command: {
+            title: 'Uninstall Hooks',
+            command: 'threadAtlas.uninstallHooks',
+          },
         }),
       ];
     }

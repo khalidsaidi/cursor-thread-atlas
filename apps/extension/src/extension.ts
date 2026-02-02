@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import {
   HOOK_EVENTS,
@@ -11,7 +12,11 @@ import {
 import type { Session, Thread } from './state/types';
 import type { NormalizedHookEvent } from './state/hookTypes';
 import { AtlasStateManager } from './state/atlasState';
-import { ThreadAtlasTreeProvider } from './views/threadAtlasTree';
+import {
+  ThreadAtlasTreeProvider,
+  type SetupInfo,
+  type SetupState,
+} from './views/threadAtlasTree';
 import { buildResumeText, openThreadDetailPanel } from './views/threadDetailPanel';
 import { getTrainingStats, trainGpModel } from './gp/learnThreading';
 import type { GpModel, ThreadingMode } from './gp/types';
@@ -67,6 +72,14 @@ type BaselineConfig = {
     minTextSim: number;
     minFileOverlap: number;
   };
+};
+
+type SetupRecord = {
+  version: number;
+  restartRequired?: boolean;
+  lastInstallAt?: string;
+  installActivationId?: string;
+  lastError?: string;
 };
 
 const DEFAULT_BASELINE_CONFIG: BaselineConfig = {
@@ -158,6 +171,43 @@ async function writeModelFile(modelPath: string, model: GpModel) {
   await fs.writeFile(modelPath, JSON.stringify(model, null, 2), 'utf8');
 }
 
+async function readSetupRecord(dataDir: string): Promise<SetupRecord> {
+  const setupPath = path.join(dataDir, 'state', 'setup.json');
+  try {
+    const raw = await fs.readFile(setupPath, 'utf8');
+    const parsed = JSON.parse(raw) as SetupRecord;
+    return {
+      version: 1,
+      restartRequired: parsed.restartRequired,
+      lastInstallAt: parsed.lastInstallAt,
+      installActivationId: parsed.installActivationId,
+      lastError: parsed.lastError,
+    };
+  } catch {
+    return { version: 1 };
+  }
+}
+
+async function writeSetupRecord(
+  dataDir: string,
+  record: SetupRecord,
+): Promise<void> {
+  const setupPath = path.join(dataDir, 'state', 'setup.json');
+  await fs.mkdir(path.dirname(setupPath), { recursive: true });
+  await fs.writeFile(setupPath, JSON.stringify(record, null, 2), 'utf8');
+}
+
+async function backupHooksFile(hooksPath: string): Promise<string | null> {
+  try {
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backupPath = `${hooksPath}.bak-${timestamp}`;
+    await fs.copyFile(hooksPath, backupPath);
+    return backupPath;
+  } catch {
+    return null;
+  }
+}
+
 function buildLearnedScorer(model: GpModel) {
   return (features: FeatureVector) => {
     const score = evaluateProgram(model.program, features);
@@ -165,16 +215,32 @@ function buildLearnedScorer(model: GpModel) {
   };
 }
 
-async function readHooksConfig(hooksPath: string) {
+type HooksConfigResult = {
+  parsed: Record<string, unknown>;
+  hooksRoot: Record<string, unknown>;
+  raw: string;
+  error?: 'invalid_json';
+};
+
+async function readHooksConfig(hooksPath: string): Promise<HooksConfigResult> {
   try {
     const rawBytes = await vscode.workspace.fs.readFile(vscode.Uri.file(hooksPath));
     const raw = Buffer.from(rawBytes).toString('utf8');
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const hooksRoot =
-      parsed && typeof parsed.hooks === 'object' && parsed.hooks
-        ? (parsed.hooks as Record<string, unknown>)
-        : parsed;
-    return { parsed, hooksRoot, raw };
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const hooksRoot =
+        parsed && typeof parsed.hooks === 'object' && parsed.hooks
+          ? (parsed.hooks as Record<string, unknown>)
+          : parsed;
+      return { parsed, hooksRoot, raw };
+    } catch {
+      return {
+        parsed: {},
+        hooksRoot: {},
+        raw,
+        error: 'invalid_json',
+      };
+    }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'FileNotFound') {
       return { parsed: {}, hooksRoot: {}, raw: '' };
@@ -746,6 +812,18 @@ export async function activate(context: vscode.ExtensionContext) {
     );
   }
 
+  const activationId = randomUUID();
+  const setupRecord = await readSetupRecord(context.globalStorageUri.fsPath);
+  if (
+    setupRecord.restartRequired &&
+    setupRecord.installActivationId &&
+    setupRecord.installActivationId !== activationId
+  ) {
+    setupRecord.restartRequired = false;
+    setupRecord.installActivationId = undefined;
+    await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
+  }
+
   const stateManager = await AtlasStateManager.create(
     context.globalStorageUri.fsPath,
   );
@@ -794,18 +872,85 @@ export async function activate(context: vscode.ExtensionContext) {
   statusBarItem.tooltip = 'Thread Atlas Hook Status';
   statusBarItem.show();
 
+  async function computeSetupInfo(): Promise<SetupInfo> {
+    const runnerExists = await fs
+      .stat(runnerPath)
+      .then(() => true)
+      .catch(() => false);
+    if (!runnerExists) {
+      return {
+        state: 'ERROR',
+        message: 'Runner missing in global storage',
+      };
+    }
+    if (setupRecord.lastError) {
+      return {
+        state: 'ERROR',
+        message: setupRecord.lastError,
+      };
+    }
+
+    const hooksConfig = await readHooksConfig(hooksPath);
+    if (hooksConfig.error === 'invalid_json') {
+      return {
+        state: 'ERROR',
+        message: 'hooks.json is invalid JSON',
+      };
+    }
+
+    if (!hooksConfig.raw) {
+      return { state: 'NOT_ENABLED', message: 'Hooks not installed' };
+    }
+
+    const hooksRoot = hooksConfig.hooksRoot as Record<string, unknown>;
+    const installed = HOOK_EVENTS.every((eventName) =>
+      extractCommands(hooksRoot[eventName]).includes(runnerCommand),
+    );
+
+    if (!installed) {
+      return { state: 'NOT_ENABLED', message: 'Hooks not configured for Thread Atlas' };
+    }
+
+    if (setupRecord.restartRequired) {
+      return { state: 'NEED_RESTART', message: 'Restart required to finish setup' };
+    }
+
+    const events = await readAllEvents(context.globalStorageUri.fsPath);
+    if (events.length === 0) {
+      return {
+        state: 'WAITING_FOR_FIRST_EVENT',
+        message: 'Waiting for first session',
+      };
+    }
+
+    return { state: 'READY', message: 'Ready' };
+  }
+
   async function refreshStatus() {
-    try {
-      const installed = await areHooksInstalled(hooksPath, runnerCommand);
-      statusBarItem.text = installed
-        ? 'Thread Atlas: ON'
-        : 'Thread Atlas: OFF';
-      statusBarItem.command = installed
-        ? 'threadAtlas.openThreads'
-        : 'threadAtlas.installHooks';
-    } catch {
-      statusBarItem.text = 'Thread Atlas: OFF';
-      statusBarItem.command = 'threadAtlas.installHooks';
+    const info = await computeSetupInfo();
+    treeProvider.setSetupInfo(info);
+    switch (info.state) {
+      case 'NOT_ENABLED':
+        statusBarItem.text = 'Thread Atlas: Setup required';
+        statusBarItem.command = 'threadAtlas.openThreads';
+        break;
+      case 'NEED_RESTART':
+        statusBarItem.text = 'Thread Atlas: Restart to finish setup';
+        statusBarItem.command = 'threadAtlas.restartCursor';
+        break;
+      case 'WAITING_FOR_FIRST_EVENT':
+        statusBarItem.text = 'Thread Atlas: Waiting for first session';
+        statusBarItem.command = 'threadAtlas.openThreads';
+        break;
+      case 'ERROR':
+        statusBarItem.text = 'Thread Atlas: Setup error';
+        statusBarItem.command = 'threadAtlas.openThreads';
+        break;
+      case 'READY':
+      default:
+        statusBarItem.text = '🧵 Thread Atlas: Ready';
+        statusBarItem.command = 'threadAtlas.openThreads';
+        break;
     }
   }
 
@@ -827,6 +972,7 @@ export async function activate(context: vscode.ExtensionContext) {
 
   async function refreshState() {
     await stateManager.refreshFromEvents();
+    await refreshStatus();
     treeProvider.refresh();
   }
 
@@ -915,17 +1061,59 @@ export async function activate(context: vscode.ExtensionContext) {
           dataDir: context.globalStorageUri.fsPath,
           runnerCommand,
         });
+        setupRecord.restartRequired = true;
+        setupRecord.lastInstallAt = new Date().toISOString();
+        setupRecord.installActivationId = activationId;
+        setupRecord.lastError = undefined;
+        await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
         await refreshStatus();
         treeProvider.refresh();
         vscode.window.showInformationMessage(
           'Thread Atlas hooks installed. Restart Cursor to activate.',
         );
       } catch (error) {
-        vscode.window.showErrorMessage(
-          `Failed to install hooks: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
+        const message =
+          error instanceof Error ? error.message : String(error);
+        setupRecord.lastError = message;
+        await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
+        if (message.includes('Unexpected token') || message.includes('JSON')) {
+          const choice = await vscode.window.showWarningMessage(
+            'Thread Atlas: hooks.json is invalid. Backup & replace it?',
+            'Backup & Replace',
+            'Cancel',
+          );
+          if (choice === 'Backup & Replace') {
+            await backupHooksFile(hooksPath);
+            try {
+              await installHooks({
+                hooksPath,
+                dataDir: context.globalStorageUri.fsPath,
+                runnerCommand,
+              });
+              setupRecord.restartRequired = true;
+              setupRecord.lastInstallAt = new Date().toISOString();
+              setupRecord.installActivationId = activationId;
+              setupRecord.lastError = undefined;
+              await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
+              await refreshStatus();
+              treeProvider.refresh();
+              vscode.window.showInformationMessage(
+                'Thread Atlas hooks installed. Restart Cursor to activate.',
+              );
+              return;
+            } catch (retryError) {
+              vscode.window.showErrorMessage(
+                `Failed to install hooks: ${
+                  retryError instanceof Error
+                    ? retryError.message
+                    : String(retryError)
+                }`,
+              );
+              return;
+            }
+          }
+        }
+        vscode.window.showErrorMessage(`Failed to install hooks: ${message}`);
       }
     },
   );
@@ -939,6 +1127,10 @@ export async function activate(context: vscode.ExtensionContext) {
           dataDir: context.globalStorageUri.fsPath,
           runnerCommand,
         });
+        setupRecord.restartRequired = false;
+        setupRecord.installActivationId = undefined;
+        setupRecord.lastError = undefined;
+        await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
         await refreshStatus();
         treeProvider.refresh();
         vscode.window.showInformationMessage('Thread Atlas hooks removed.');
@@ -971,6 +1163,28 @@ export async function activate(context: vscode.ExtensionContext) {
     'threadAtlas.refresh',
     async () => {
       await refreshState();
+    },
+  );
+
+  const restartCommand = vscode.commands.registerCommand(
+    'threadAtlas.restartCursor',
+    async () => {
+      await vscode.commands.executeCommand('workbench.action.reloadWindow');
+    },
+  );
+
+  const openPrivacyCommand = vscode.commands.registerCommand(
+    'threadAtlas.openPrivacy',
+    async () => {
+      const readmePath = vscode.Uri.joinPath(context.extensionUri, 'README.md');
+      try {
+        const doc = await vscode.workspace.openTextDocument(readmePath);
+        await vscode.commands.executeCommand('markdown.showPreview', doc.uri);
+      } catch {
+        vscode.window.showInformationMessage(
+          'Thread Atlas captures prompts (truncated), responses (truncated), and file edit summaries. No file contents or shell history are stored.',
+        );
+      }
     },
   );
 
@@ -1468,91 +1682,123 @@ export async function activate(context: vscode.ExtensionContext) {
     },
   );
 
+  const runSelfCheck = async () => {
+    const lines: string[] = [];
+    const runnerTarget = path.join(
+      context.globalStorageUri.fsPath,
+      'bin',
+      'thread-atlas-hook.mjs',
+    );
+    let runnerOk = false;
+    try {
+      await fs.stat(runnerTarget);
+      runnerOk = true;
+      lines.push(`Runner exists: yes (${runnerTarget})`);
+    } catch (error) {
+      lines.push(
+        `Runner exists: no (${error instanceof Error ? error.message : String(error)})`,
+      );
+    }
+
+    const conversationId = `self-check-${Date.now()}`;
+    const selfCheckPath = path.join(
+      context.globalStorageUri.fsPath,
+      'state',
+      'self-check.jsonl',
+    );
+    const now = new Date();
+    const promptText = 'Thread Atlas self-check event.';
+    let appendOk = false;
+    try {
+      await fs.mkdir(path.dirname(selfCheckPath), { recursive: true });
+      const events = [
+        {
+          id: `${conversationId}-1`,
+          ts: now.toISOString(),
+          hook_event_name: 'self_check',
+          internal_event: true,
+          conversation_id: conversationId,
+          workspace_roots: [],
+          prompt: {
+            text: promptText,
+            length: promptText.length,
+            truncated: false,
+          },
+        },
+        {
+          id: `${conversationId}-2`,
+          ts: new Date(now.getTime() + 1000).toISOString(),
+          hook_event_name: 'self_check',
+          internal_event: true,
+          conversation_id: conversationId,
+          workspace_roots: [],
+          status: 'completed',
+          loop_count: 0,
+        },
+      ];
+      await fs.appendFile(
+        selfCheckPath,
+        events.map((event) => `${JSON.stringify(event)}\n`).join(''),
+        'utf8',
+      );
+      appendOk = true;
+      lines.push(`JSONL append: ok (${selfCheckPath})`);
+    } catch (error) {
+      lines.push(
+        `JSONL append: failed (${error instanceof Error ? error.message : String(error)})`,
+      );
+    }
+
+    try {
+      await refreshState();
+      lines.push('Tree refresh: ok');
+    } catch (error) {
+      lines.push(
+        `Tree refresh: failed (${error instanceof Error ? error.message : String(error)})`,
+      );
+    }
+
+    return { ok: runnerOk && appendOk, lines };
+  };
+
   const selfCheckCommand = vscode.commands.registerCommand(
     'threadAtlas.selfCheck',
     async () => {
-      const lines: string[] = [];
-      const runnerTarget = path.join(
-        context.globalStorageUri.fsPath,
-        'bin',
-        'thread-atlas-hook.mjs',
-      );
-      let runnerOk = false;
-      try {
-        await fs.stat(runnerTarget);
-        runnerOk = true;
-        lines.push(`Runner exists: yes (${runnerTarget})`);
-      } catch (error) {
-        lines.push(
-          `Runner exists: no (${error instanceof Error ? error.message : String(error)})`,
-        );
-      }
-
-      const conversationId = `self-check-${Date.now()}`;
-      const selfCheckPath = path.join(
-        context.globalStorageUri.fsPath,
-        'state',
-        'self-check.jsonl',
-      );
-      const now = new Date();
-      const promptText = 'Thread Atlas self-check event.';
-      let appendOk = false;
-      try {
-        await fs.mkdir(path.dirname(selfCheckPath), { recursive: true });
-        const events = [
-          {
-            id: `${conversationId}-1`,
-            ts: now.toISOString(),
-            hook_event_name: 'self_check',
-            internal_event: true,
-            conversation_id: conversationId,
-            workspace_roots: [],
-            prompt: {
-              text: promptText,
-              length: promptText.length,
-              truncated: false,
-            },
-          },
-          {
-            id: `${conversationId}-2`,
-            ts: new Date(now.getTime() + 1000).toISOString(),
-            hook_event_name: 'self_check',
-            internal_event: true,
-            conversation_id: conversationId,
-            workspace_roots: [],
-            status: 'completed',
-            loop_count: 0,
-          },
-        ];
-        await fs.appendFile(
-          selfCheckPath,
-          events.map((event) => `${JSON.stringify(event)}\n`).join(''),
-          'utf8',
-        );
-        appendOk = true;
-        lines.push(`JSONL append: ok (${selfCheckPath})`);
-      } catch (error) {
-        lines.push(
-          `JSONL append: failed (${error instanceof Error ? error.message : String(error)})`,
-        );
-      }
-
-      try {
-        await refreshState();
-        lines.push('Tree refresh: ok');
-      } catch (error) {
-        lines.push(
-          `Tree refresh: failed (${error instanceof Error ? error.message : String(error)})`,
-        );
-      }
-
+      const result = await runSelfCheck();
       outputChannel.clear();
       outputChannel.appendLine('Thread Atlas Self Check');
-      outputChannel.appendLine(lines.join('\n'));
+      outputChannel.appendLine(result.lines.join('\n'));
       outputChannel.show(true);
       vscode.window.showInformationMessage(
-        `Thread Atlas self-check ${runnerOk && appendOk ? 'passed' : 'completed with issues'}.`,
+        `Thread Atlas self-check ${result.ok ? 'passed' : 'completed with issues'}.`,
       );
+    },
+  );
+
+  const verifySetupCommand = vscode.commands.registerCommand(
+    'threadAtlas.verifySetup',
+    async () => {
+      const result = await runSelfCheck();
+      const info = await computeSetupInfo();
+      const summary =
+        info.state === 'READY'
+          ? 'Setup is ready.'
+          : info.state === 'WAITING_FOR_FIRST_EVENT'
+            ? 'Setup is ready, waiting for first session.'
+            : info.state === 'NEED_RESTART'
+              ? 'Restart required to finish setup.'
+              : info.state === 'NOT_ENABLED'
+                ? 'Tracking not enabled.'
+                : 'Setup error. Open diagnostics for details.';
+      vscode.window.showInformationMessage(
+        `Thread Atlas: ${summary} (Self check ${result.ok ? 'passed' : 'issues'})`,
+      );
+      outputChannel.clear();
+      outputChannel.appendLine('Thread Atlas Verify Setup');
+      outputChannel.appendLine(summary);
+      outputChannel.appendLine('');
+      outputChannel.appendLine(result.lines.join('\n'));
+      outputChannel.show(true);
     },
   );
 
@@ -1909,6 +2155,8 @@ export async function activate(context: vscode.ExtensionContext) {
     openAuditLogCommand,
     openThreadsCommand,
     refreshCommand,
+    restartCommand,
+    openPrivacyCommand,
     simulateCommand,
     improveThreadingCommand,
     revertThreadingCommand,
@@ -1919,6 +2167,7 @@ export async function activate(context: vscode.ExtensionContext) {
     toggleModelLockCommand,
     resetLearnedModelCommand,
     diagnosticReportCommand,
+    verifySetupCommand,
     selfCheckCommand,
     openThreadDetailsCommand,
     explainThreadCommand,
