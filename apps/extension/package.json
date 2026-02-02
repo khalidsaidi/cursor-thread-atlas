@@ -10,7 +10,7 @@
     "directory": "apps/extension"
   },
   "engines": {
-    "vscode": "^1.108.1"
+    "vscode": "^1.105.0"
   },
   "categories": [
     "Other"
@@ -299,7 +299,7 @@
     "test:unit": "vitest run"
   },
   "devDependencies": {
-    "@types/vscode": "^1.108.1",
+    "@types/vscode": "^1.105.1",
     "@types/mocha": "^10.0.10",
     "@types/node": "22.x",
     "typescript-eslint": "^8.52.0",
