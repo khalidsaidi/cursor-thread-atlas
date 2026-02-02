@@ -314,6 +314,14 @@ export class ThreadAtlasTreeProvider
 
     if (element.kind === 'root' && element.label === 'Advanced') {
       return [
+        new AtlasNode('Enable tracking', 'setup', {
+          description: 'Reinstall hooks',
+          icon: new vscode.ThemeIcon('plug'),
+          command: {
+            title: 'Enable tracking',
+            command: 'threadAtlas.installHooks',
+          },
+        }),
         new AtlasNode('Run Diagnostic Report', 'setup', {
           description: 'Copy a full setup report',
           icon: new vscode.ThemeIcon('output'),

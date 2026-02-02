@@ -1132,6 +1132,21 @@ export async function activate(context: vscode.ExtensionContext) {
       );
     });
 
+    if (extraHooksTargets.length > 0) {
+      const windowsInstalled = hookConfigs.some(({ config, target }) => {
+        if (!extraHooksTargets.includes(target) || !config.raw) {
+          return false;
+        }
+        const hooksRoot = config.hooksRoot as Record<string, unknown>;
+        return HOOK_EVENTS.every((eventName) =>
+          extractCommands(hooksRoot[eventName]).includes(wslRunnerCommand),
+        );
+      });
+      if (!windowsInstalled) {
+        return { state: 'NOT_ENABLED', message: 'Windows hooks not installed yet' };
+      }
+    }
+
     if (!anyInstalled) {
       return { state: 'NOT_ENABLED', message: 'Hooks not configured for Thread Atlas' };
     }
