@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
-  "status": "wsl-install-gate",
-  "notes": "Require Windows hooks installed when WSL detected; Advanced panel shows Enable tracking for re-install.",
+  "status": "setup-always-visible",
+  "notes": "Always show Setup root so Advanced actions remain accessible; WSL install gate still enforced.",
   "updatedAt": "2026-02-02"
 }

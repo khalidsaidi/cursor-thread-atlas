@@ -195,25 +195,30 @@ export class ThreadAtlasTreeProvider
       const hasData =
         this.stateManager.getSessions().length > 0 ||
         this.stateManager.getThreads().length > 0;
-      const showSetup = this.setupInfo.state !== 'READY' || !hasData;
-      if (showSetup) {
-        const label =
-          this.setupInfo.state === 'ERROR'
+      const isReady = this.setupInfo.state === 'READY';
+      const label =
+        this.setupInfo.state === 'ERROR'
+          ? 'Setup: Action needed'
+          : this.setupInfo.state === 'NOT_ENABLED'
             ? 'Setup: Action needed'
-            : hasData
-              ? 'Setup'
-              : 'Setup: Waiting for first session';
-        nodes.push(
-          new AtlasNode(label, 'root', {
-            icon: new vscode.ThemeIcon(
-              this.setupInfo.state === 'ERROR' ? 'error' : 'info',
-            ),
-            description: this.setupInfo.message,
-            collapsible: vscode.TreeItemCollapsibleState.Expanded,
-            contextValue: 'threadAtlas.setupRoot',
-          }),
-        );
-      }
+            : this.setupInfo.state === 'NEED_RESTART'
+              ? 'Setup: Restart required'
+              : this.setupInfo.state === 'WAITING_FOR_FIRST_EVENT'
+                ? 'Setup: Waiting for first session'
+                : 'Setup (Ready)';
+      nodes.push(
+        new AtlasNode(label, 'root', {
+          icon: new vscode.ThemeIcon(
+            this.setupInfo.state === 'ERROR' ? 'error' : 'info',
+          ),
+          description: this.setupInfo.message,
+          collapsible:
+            isReady && hasData
+              ? vscode.TreeItemCollapsibleState.Collapsed
+              : vscode.TreeItemCollapsibleState.Expanded,
+          contextValue: 'threadAtlas.setupRoot',
+        }),
+      );
       nodes.push(
         new AtlasNode('Threads', 'root', {
           icon: new vscode.ThemeIcon('list-unordered'),
