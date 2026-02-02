@@ -84,6 +84,19 @@ type SetupRecord = {
   lastError?: string;
 };
 
+function getWorkspaceHooksPaths(): string[] {
+  const folders = vscode.workspace.workspaceFolders ?? [];
+  const paths: string[] = [];
+  for (const folder of folders) {
+    const root = folder.uri.fsPath;
+    if (!root) {
+      continue;
+    }
+    paths.push(path.join(root, '.cursor', 'hooks.json'));
+  }
+  return paths;
+}
+
 const DEFAULT_BASELINE_CONFIG: BaselineConfig = {
   version: 1,
   threshold: 0.3,
@@ -916,8 +929,12 @@ export async function activate(context: vscode.ExtensionContext) {
       };
     }
 
+    const workspaceTargets = getWorkspaceHooksPaths();
+    const allTargets = Array.from(
+      new Set([...hooksTargets.targets, ...workspaceTargets]),
+    );
     const hookConfigs = await Promise.all(
-      hooksTargets.targets.map(async (target) => ({
+      allTargets.map(async (target) => ({
         target,
         config: await readHooksConfig(target),
       })),
@@ -1093,7 +1110,10 @@ export async function activate(context: vscode.ExtensionContext) {
       try {
         hooksTargets = await resolveHooksTargets();
         hooksPath = hooksTargets.primary;
-        const targets = hooksTargets.targets;
+        const workspaceTargets = getWorkspaceHooksPaths();
+        const targets = Array.from(
+          new Set([...hooksTargets.targets, ...workspaceTargets]),
+        );
         const installedPaths: string[] = [];
         for (const target of targets) {
           const existingConfig = await readHooksConfig(target);
@@ -1145,7 +1165,10 @@ export async function activate(context: vscode.ExtensionContext) {
     'threadAtlas.uninstallHooks',
     async () => {
       try {
-        const targets = setupRecord.hookPaths ?? hooksTargets.targets;
+        const workspaceTargets = getWorkspaceHooksPaths();
+        const targets = setupRecord.hookPaths ?? Array.from(
+          new Set([...hooksTargets.targets, ...workspaceTargets]),
+        );
         for (const target of targets) {
           await uninstallHooks({
             hooksPath: target,

@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
-  "status": "gp-governance-hardening",
-  "notes": "Setup state machine + onboarding panel; hooks installation targets all detected Cursor user paths.",
+  "status": "hook-runner-fix",
+  "notes": "Fixed packaged hook runner double-shebang crash; hooks installation targets all detected Cursor user paths.",
   "updatedAt": "2026-02-02"
 }
