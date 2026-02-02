@@ -1677,7 +1677,10 @@ export async function activate(context: vscode.ExtensionContext) {
         replacements,
         redactionSettings,
       );
-      const hooksTargetsReport = hooksTargets.targets
+      const workspaceTargets = getWorkspaceHooksPaths();
+      const hooksTargetsReport = Array.from(
+        new Set([...hooksTargets.targets, ...workspaceTargets]),
+      )
         .map((target) => `- ${target} (${getHooksLocationLabel(target)})`)
         .join('\n');
       const buildInfo = await readBuildInfo(context);

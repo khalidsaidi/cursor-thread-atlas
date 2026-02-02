@@ -50,17 +50,30 @@ function getCandidateHooksPaths(): string[] {
   // Cursor server (Linux) user data dir
   candidates.push(path.join(home, '.cursor-server', 'data', 'User', 'hooks.json'));
 
-  // Cursor desktop (Linux/others) user data dir
-  candidates.push(path.join(home, '.config', 'Cursor', 'User', 'hooks.json'));
+  // Cursor desktop (Linux) user data dir
+  if (process.platform === 'linux') {
+    candidates.push(path.join(home, '.config', 'Cursor', 'User', 'hooks.json'));
+  }
 
   // macOS
-  candidates.push(
-    path.join(home, 'Library', 'Application Support', 'Cursor', 'User', 'hooks.json'),
-  );
+  if (process.platform === 'darwin') {
+    candidates.push(
+      path.join(
+        home,
+        'Library',
+        'Application Support',
+        'Cursor',
+        'User',
+        'hooks.json',
+      ),
+    );
+  }
 
   // Windows
-  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
-  candidates.push(path.join(appData, 'Cursor', 'User', 'hooks.json'));
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+    candidates.push(path.join(appData, 'Cursor', 'User', 'hooks.json'));
+  }
 
   // Legacy global path
   candidates.push(path.join(home, '.cursor', 'hooks.json'));
@@ -74,50 +87,31 @@ export type HooksTargets = {
 };
 
 export async function resolveHooksTargets(): Promise<HooksTargets> {
-  const home = os.homedir();
-  const cursorServerDir = path.join(home, '.cursor-server', 'data', 'User');
-  const preferred: string[] = [];
-  preferred.push(path.join(cursorServerDir, 'hooks.json'));
-  const cursorUserDirs = [
-    path.join(home, '.config', 'Cursor', 'User'),
-    path.join(home, 'Library', 'Application Support', 'Cursor', 'User'),
-    path.join(
-      process.env.APPDATA || path.join(home, 'AppData', 'Roaming'),
-      'Cursor',
-      'User',
-    ),
-  ];
+  const preferred = getCandidateHooksPaths();
+  let primary: string | undefined;
 
-  for (const dir of cursorUserDirs) {
-    preferred.push(path.join(dir, 'hooks.json'));
-  }
-
-  preferred.push(path.join(home, '.cursor', 'hooks.json'));
-
-  const targets: string[] = [];
   for (const candidate of preferred) {
     try {
       await fs.stat(candidate);
-      targets.push(candidate);
-      continue;
+      primary = candidate;
+      break;
     } catch {
       // ignore
     }
-
     try {
       await fs.stat(path.dirname(candidate));
-      targets.push(candidate);
+      primary = candidate;
+      break;
     } catch {
       // ignore
     }
   }
 
-  const uniqueTargets = Array.from(new Set(targets));
-  if (uniqueTargets.length === 0) {
-    uniqueTargets.push(path.join(home, '.cursor', 'hooks.json'));
+  if (!primary) {
+    primary = preferred[preferred.length - 1];
   }
 
-  return { primary: uniqueTargets[0], targets: uniqueTargets };
+  return { primary, targets: Array.from(new Set(preferred)) };
 }
 
 export async function getDefaultHooksPath() {

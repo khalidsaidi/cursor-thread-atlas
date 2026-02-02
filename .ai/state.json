@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
-  "status": "setup-visibility",
-  "notes": "Setup panel remains visible until first session captured; clean uninstall command removes hooks + data; hook runner double-shebang crash fixed.",
+  "status": "hooks-paths",
+  "notes": "Install hooks to all OS-relevant global paths; setup panel remains visible until first session captured; clean uninstall removes hooks + data.",
   "updatedAt": "2026-02-02"
 }
