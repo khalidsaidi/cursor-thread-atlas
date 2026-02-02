@@ -320,30 +320,44 @@ async function getWindowsHooksTargetsFromWsl(): Promise<string[]> {
       // ignore
     }
   }
-  if (!cmdPath) {
-    return [];
-  }
-
   let appDataWin = '';
-  if (cmdPath.endsWith('cmd.exe')) {
-    const result = await runCommand(cmdPath, ['/c', 'echo', '%APPDATA%']);
-    appDataWin = extractWindowsPath(`${result.stdout}\n${result.stderr}`) ?? '';
-  } else {
-    const result = await runCommand(cmdPath, ['-NoProfile', '-Command', '$env:APPDATA']);
-    appDataWin = extractWindowsPath(`${result.stdout}\n${result.stderr}`) ?? '';
-  }
-
-  if (!appDataWin) {
-    let userProfileWin = '';
-    if (cmdPath.endsWith('cmd.exe')) {
-      const result = await runCommand(cmdPath, ['/c', 'echo', '%USERPROFILE%']);
-      userProfileWin = extractWindowsPath(`${result.stdout}\n${result.stderr}`) ?? '';
-    } else {
-      const result = await runCommand(cmdPath, ['-NoProfile', '-Command', '$env:USERPROFILE']);
-      userProfileWin = extractWindowsPath(`${result.stdout}\n${result.stderr}`) ?? '';
+  if (cmdPath) {
+    try {
+      if (cmdPath.endsWith('cmd.exe')) {
+        const result = await runCommand(cmdPath, ['/c', 'echo', '%APPDATA%']);
+        appDataWin = extractWindowsPath(`${result.stdout}\n${result.stderr}`) ?? '';
+      } else {
+        const result = await runCommand(cmdPath, [
+          '-NoProfile',
+          '-Command',
+          '$env:APPDATA',
+        ]);
+        appDataWin = extractWindowsPath(`${result.stdout}\n${result.stderr}`) ?? '';
+      }
+    } catch {
+      appDataWin = '';
     }
-    if (userProfileWin) {
-      appDataWin = `${userProfileWin}\\AppData\\Roaming`;
+
+    if (!appDataWin) {
+      let userProfileWin = '';
+      try {
+        if (cmdPath.endsWith('cmd.exe')) {
+          const result = await runCommand(cmdPath, ['/c', 'echo', '%USERPROFILE%']);
+          userProfileWin = extractWindowsPath(`${result.stdout}\n${result.stderr}`) ?? '';
+        } else {
+          const result = await runCommand(cmdPath, [
+            '-NoProfile',
+            '-Command',
+            '$env:USERPROFILE',
+          ]);
+          userProfileWin = extractWindowsPath(`${result.stdout}\n${result.stderr}`) ?? '';
+        }
+      } catch {
+        userProfileWin = '';
+      }
+      if (userProfileWin) {
+        appDataWin = `${userProfileWin}\\AppData\\Roaming`;
+      }
     }
   }
 
@@ -359,6 +373,35 @@ async function getWindowsHooksTargetsFromWsl(): Promise<string[]> {
     try {
       await fs.stat(path.dirname(programDataHooks));
       targets.push(programDataHooks);
+    } catch {
+      // ignore
+    }
+  }
+
+  if (targets.length === 0) {
+    try {
+      const usersDir = '/mnt/c/Users';
+      const entries = await fs.readdir(usersDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) {
+          continue;
+        }
+        const candidate = path.join(
+          usersDir,
+          entry.name,
+          'AppData',
+          'Roaming',
+          'Cursor',
+          'User',
+          'hooks.json',
+        );
+        try {
+          await fs.stat(path.dirname(candidate));
+          targets.push(candidate);
+        } catch {
+          // ignore
+        }
+      }
     } catch {
       // ignore
     }

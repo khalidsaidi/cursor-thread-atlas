@@ -36,3 +36,4 @@
 - 2026-02-02: Require Windows hook install when WSL is detected and surface enable tracking in Advanced panel.
 - 2026-02-02: Always show Setup root so Advanced actions remain accessible.
 - 2026-02-02: Harden Windows APPDATA parsing for WSL hook installs.
+- 2026-02-02: Fallback to scanning /mnt/c/Users for Windows hooks.json when APPDATA lookup fails.

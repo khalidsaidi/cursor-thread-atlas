@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
-  "status": "wsl-appdata-parse",
-  "notes": "Hardened Windows APPDATA parsing for WSL hook installs; Setup root always visible.",
+  "status": "wsl-appdata-scan",
+  "notes": "Fallback scan of /mnt/c/Users for Windows hooks.json when APPDATA lookup fails.",
   "updatedAt": "2026-02-02"
 }
