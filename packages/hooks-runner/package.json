@@ -1,5 +1,21 @@
 {
   "name": "@thread-atlas/hooks-runner",
   "version": "0.0.0",
-  "private": true
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "lint": "eslint src",
+    "typecheck": "tsc --noEmit",
+    "build": "node esbuild.cjs",
+    "build:prod": "node esbuild.cjs --production",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@thread-atlas/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "esbuild": "^0.27.2",
+    "vitest": "^2.1.9"
+  }
 }
