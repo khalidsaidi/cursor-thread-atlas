@@ -16,6 +16,7 @@ export type NormalizedHookEvent = {
   ts?: string;
   hook_event_name: string;
   conversation_id: string;
+  internal_event?: boolean;
   generation_id?: string;
   model?: string;
   cursor_version?: string;

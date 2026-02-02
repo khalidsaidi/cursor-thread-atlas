@@ -62,6 +62,9 @@ async function readEvents(globalStoragePath: string): Promise<LoggedEvent[]> {
         for (const line of lines) {
           try {
             const parsed = JSON.parse(line) as NormalizedHookEvent;
+            if (parsed.internal_event || parsed.hook_event_name === 'self_check') {
+              continue;
+            }
             events.push(parsed);
           } catch {
             continue;

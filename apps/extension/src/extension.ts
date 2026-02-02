@@ -205,6 +205,24 @@ function redactString(value: string, replacements: Array<[string, string]>): str
     }
     result = result.split(from).join(to);
   }
+  const tokenPatterns: RegExp[] = [
+    /AIza[0-9A-Za-z\-_]{10,}/g,
+    /ya29\.[0-9A-Za-z\-_]+/g,
+    /ghp_[A-Za-z0-9]{20,}/g,
+    /github_pat_[A-Za-z0-9_]{20,}/g,
+    /sk-[A-Za-z0-9]{20,}/g,
+    /xox[baprs]-[0-9A-Za-z-]{10,}/g,
+  ];
+  for (const pattern of tokenPatterns) {
+    result = result.replace(pattern, '[REDACTED_TOKEN]');
+  }
+  const maxLength = 400;
+  if (result.length > maxLength) {
+    const originalLength = result.length;
+    result = `${result.slice(0, maxLength)}…[truncated ${
+      originalLength - maxLength
+    } chars]`;
+  }
   return result;
 }
 
@@ -358,6 +376,9 @@ async function readAllEvents(dataDir: string): Promise<NormalizedHookEvent[]> {
         for (const line of lines) {
           try {
             const parsed = JSON.parse(line) as NormalizedHookEvent;
+            if (parsed.internal_event || parsed.hook_event_name === 'self_check') {
+              continue;
+            }
             events.push(parsed);
           } catch {
             continue;
@@ -1345,22 +1366,22 @@ export async function activate(context: vscode.ExtensionContext) {
       }
 
       const conversationId = `self-check-${Date.now()}`;
-      const threadDir = path.join(
+      const selfCheckPath = path.join(
         context.globalStorageUri.fsPath,
-        'threads',
-        conversationId,
+        'state',
+        'self-check.jsonl',
       );
-      const eventsPath = path.join(threadDir, 'events.jsonl');
       const now = new Date();
       const promptText = 'Thread Atlas self-check event.';
       let appendOk = false;
       try {
-        await fs.mkdir(threadDir, { recursive: true });
+        await fs.mkdir(path.dirname(selfCheckPath), { recursive: true });
         const events = [
           {
             id: `${conversationId}-1`,
             ts: now.toISOString(),
-            hook_event_name: 'beforeSubmitPrompt',
+            hook_event_name: 'self_check',
+            internal_event: true,
             conversation_id: conversationId,
             workspace_roots: [],
             prompt: {
@@ -1372,7 +1393,8 @@ export async function activate(context: vscode.ExtensionContext) {
           {
             id: `${conversationId}-2`,
             ts: new Date(now.getTime() + 1000).toISOString(),
-            hook_event_name: 'stop',
+            hook_event_name: 'self_check',
+            internal_event: true,
             conversation_id: conversationId,
             workspace_roots: [],
             status: 'completed',
@@ -1380,12 +1402,12 @@ export async function activate(context: vscode.ExtensionContext) {
           },
         ];
         await fs.appendFile(
-          eventsPath,
+          selfCheckPath,
           events.map((event) => `${JSON.stringify(event)}\n`).join(''),
           'utf8',
         );
         appendOk = true;
-        lines.push(`JSONL append: ok (${eventsPath})`);
+        lines.push(`JSONL append: ok (${selfCheckPath})`);
       } catch (error) {
         lines.push(
           `JSONL append: failed (${error instanceof Error ? error.message : String(error)})`,

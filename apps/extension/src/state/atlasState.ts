@@ -89,6 +89,10 @@ const STOPWORDS = new Set([
   'there',
 ]);
 
+function isInternalEvent(event: NormalizedHookEvent): boolean {
+  return event.internal_event === true || event.hook_event_name === 'self_check';
+}
+
 type IndexState = {
   version: number;
   updatedAt: string;
@@ -261,6 +265,9 @@ async function readEvents(dataDir: string): Promise<NormalizedHookEvent[]> {
         for (const line of lines) {
           try {
             const parsed = JSON.parse(line) as NormalizedHookEvent;
+            if (isInternalEvent(parsed)) {
+              continue;
+            }
             events.push(parsed);
           } catch {
             continue;
@@ -631,9 +638,9 @@ function buildSessionDrafts(events: NormalizedHookEvent[]): SessionDraft[] {
   const drafts: SessionDraft[] = [];
 
   for (const [conversationId, conversationEvents] of grouped.entries()) {
-    const sorted = conversationEvents.sort((a, b) =>
-      (a.ts ?? '').localeCompare(b.ts ?? ''),
-    );
+    const sorted = conversationEvents
+      .filter((event) => !isInternalEvent(event))
+      .sort((a, b) => (a.ts ?? '').localeCompare(b.ts ?? ''));
     let current: SessionDraft | null = null;
 
     const startSession = (event: NormalizedHookEvent): SessionDraft => {
