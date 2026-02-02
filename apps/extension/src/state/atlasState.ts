@@ -22,7 +22,7 @@ const MAX_RECENT_FILES = 40;
 const MAX_THREAD_SESSION_TEXT = 5;
 const DEFAULT_BASELINE_CONFIG = {
   version: 1,
-  threshold: 0.38,
+  threshold: 0.3,
   weights: {
     textSim: 0.45,
     sameProject: 0.25,
