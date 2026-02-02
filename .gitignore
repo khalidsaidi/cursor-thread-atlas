@@ -1,5 +1,6 @@
 .ai/tmp/
 **/.env*
+!**/.env.example
 **/*-key.json
 **/*serviceAccount*.json
 **/firebase-debug.log
