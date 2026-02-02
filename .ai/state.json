@@ -2,6 +2,6 @@
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
   "status": "gp-governance-hardening",
-  "notes": "Setup state machine + onboarding panel; hooks path auto-detection added for Cursor user dir.",
+  "notes": "Setup state machine + onboarding panel; hooks path now prioritizes Cursor server user dir.",
   "updatedAt": "2026-02-02"
 }
