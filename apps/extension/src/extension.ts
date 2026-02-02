@@ -5,6 +5,7 @@ import {
   installHooks,
   uninstallHooks,
 } from './hooks/installer';
+import { ThreadAtlasTreeProvider } from './views/threadAtlasTree';
 
 async function ensureStorageFolders(context: vscode.ExtensionContext) {
   await vscode.workspace.fs.createDirectory(context.globalStorageUri);
@@ -118,6 +119,15 @@ export async function activate(context: vscode.ExtensionContext) {
   );
   const hooksPath = getDefaultHooksPath();
 
+  const outputChannel = vscode.window.createOutputChannel('Thread Atlas Audit');
+  const treeProvider = new ThreadAtlasTreeProvider(
+    context.globalStorageUri.fsPath,
+    outputChannel,
+  );
+  const treeView = vscode.window.createTreeView('threadAtlasView', {
+    treeDataProvider: treeProvider,
+  });
+
   const statusBarItem = vscode.window.createStatusBarItem(
     vscode.StatusBarAlignment.Left,
     100,
@@ -157,6 +167,7 @@ export async function activate(context: vscode.ExtensionContext) {
           runnerCommand,
         });
         await refreshStatus();
+        treeProvider.refresh();
         vscode.window.showInformationMessage(
           'Thread Atlas hooks installed. Restart Cursor to activate.',
         );
@@ -180,6 +191,7 @@ export async function activate(context: vscode.ExtensionContext) {
           runnerCommand,
         });
         await refreshStatus();
+        treeProvider.refresh();
         vscode.window.showInformationMessage('Thread Atlas hooks removed.');
       } catch (error) {
         vscode.window.showErrorMessage(
@@ -191,12 +203,25 @@ export async function activate(context: vscode.ExtensionContext) {
     },
   );
 
+  const openAuditLogCommand = vscode.commands.registerCommand(
+    'threadAtlas.openAuditLog',
+    async () => {
+      await vscode.commands.executeCommand('workbench.view.extension.threadAtlas');
+      await treeProvider.showAuditLog();
+    },
+  );
+
   const openThreadsCommand = vscode.commands.registerCommand(
     'threadAtlas.openThreads',
-    () => {
-      vscode.window.showInformationMessage(
-        'Thread Atlas views are initializing. Audit Log and Threads will appear after refresh.',
-      );
+    async () => {
+      await vscode.commands.executeCommand('workbench.view.extension.threadAtlas');
+    },
+  );
+
+  const showEventDetailsCommand = vscode.commands.registerCommand(
+    'threadAtlas.showEventDetails',
+    (event) => {
+      treeProvider.showEventDetails(event);
     },
   );
 
@@ -204,7 +229,11 @@ export async function activate(context: vscode.ExtensionContext) {
     helloCommand,
     installCommand,
     uninstallCommand,
+    openAuditLogCommand,
     openThreadsCommand,
+    showEventDetailsCommand,
+    treeView,
+    outputChannel,
     statusBarItem,
   );
 

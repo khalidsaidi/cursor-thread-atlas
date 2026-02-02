@@ -15,10 +15,28 @@
     "onCommand:threadAtlas.hello",
     "onCommand:threadAtlas.installHooks",
     "onCommand:threadAtlas.uninstallHooks",
+    "onCommand:threadAtlas.openAuditLog",
     "onCommand:threadAtlas.openThreads"
   ],
   "main": "./dist/extension.js",
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "threadAtlas",
+          "title": "Thread Atlas",
+          "icon": "resources/thread-atlas.svg"
+        }
+      ]
+    },
+    "views": {
+      "threadAtlas": [
+        {
+          "id": "threadAtlasView",
+          "name": "Thread Atlas"
+        }
+      ]
+    },
     "commands": [
       {
         "command": "threadAtlas.hello",
@@ -31,6 +49,10 @@
       {
         "command": "threadAtlas.uninstallHooks",
         "title": "Thread Atlas: Uninstall Hooks"
+      },
+      {
+        "command": "threadAtlas.openAuditLog",
+        "title": "Thread Atlas: Open Audit Log"
       },
       {
         "command": "threadAtlas.openThreads",
