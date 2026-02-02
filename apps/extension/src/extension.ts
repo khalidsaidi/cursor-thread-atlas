@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
 import path from 'node:path';
 import * as vscode from 'vscode';
 import {
@@ -147,25 +148,155 @@ function buildLearnedScorer(model: GpModel) {
 
 async function readHooksConfig(hooksPath: string) {
   try {
-    const raw = await vscode.workspace.fs.readFile(vscode.Uri.file(hooksPath));
-    const parsed = JSON.parse(Buffer.from(raw).toString('utf8')) as Record<
-      string,
-      unknown
-    >;
+    const rawBytes = await vscode.workspace.fs.readFile(vscode.Uri.file(hooksPath));
+    const raw = Buffer.from(rawBytes).toString('utf8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
     const hooksRoot =
       parsed && typeof parsed.hooks === 'object' && parsed.hooks
         ? (parsed.hooks as Record<string, unknown>)
         : parsed;
-    return { parsed, hooksRoot };
+    return { parsed, hooksRoot, raw };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'FileNotFound') {
-      return { parsed: {}, hooksRoot: {} };
+      return { parsed: {}, hooksRoot: {}, raw: '' };
     }
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return { parsed: {}, hooksRoot: {} };
+      return { parsed: {}, hooksRoot: {}, raw: '' };
     }
     throw error;
   }
+}
+
+async function readFileIfExists(filePath: string): Promise<string | null> {
+  try {
+    return await fs.readFile(filePath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return null;
+    }
+    return null;
+  }
+}
+
+function redactString(value: string, replacements: Array<[string, string]>): string {
+  let result = value;
+  for (const [from, to] of replacements) {
+    if (!from) {
+      continue;
+    }
+    result = result.split(from).join(to);
+  }
+  return result;
+}
+
+function sanitizeForReport(
+  value: unknown,
+  replacements: Array<[string, string]>,
+): unknown {
+  if (typeof value === 'string') {
+    return redactString(value, replacements);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeForReport(item, replacements));
+  }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const next: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(record)) {
+      next[key] = sanitizeForReport(item, replacements);
+    }
+    return next;
+  }
+  return value;
+}
+
+function formatJsonForReport(
+  raw: string | null,
+  replacements: Array<[string, string]>,
+): string {
+  if (!raw) {
+    return 'not found';
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    const sanitized = sanitizeForReport(parsed, replacements);
+    return JSON.stringify(sanitized, null, 2);
+  } catch {
+    return redactString(raw, replacements);
+  }
+}
+
+function extractChainCommand(entry: unknown): string | undefined {
+  if (!entry) {
+    return undefined;
+  }
+  if (typeof entry === 'string') {
+    return entry;
+  }
+  if (typeof entry === 'object') {
+    const record = entry as Record<string, unknown>;
+    if (typeof record.command === 'string') {
+      return record.command;
+    }
+    const item = record.item;
+    if (typeof item === 'string') {
+      return item;
+    }
+    if (item && typeof item === 'object') {
+      const command = (item as { command?: unknown }).command;
+      return typeof command === 'string' ? command : undefined;
+    }
+  }
+  return undefined;
+}
+
+function summarizeHookChains(
+  chainFile: Record<string, unknown> | null,
+  replacements: Array<[string, string]>,
+): string[] {
+  if (!chainFile) {
+    return ['Hook chains: not found'];
+  }
+  const chains =
+    chainFile && typeof chainFile === 'object'
+      ? (chainFile as Record<string, unknown>)
+      : {};
+  const enabled =
+    typeof chains.enabled === 'boolean' ? (chains.enabled as boolean) : true;
+  const version =
+    typeof chains.version === 'number' ? (chains.version as number) : 'n/a';
+  const chainMap =
+    chains.chains && typeof chains.chains === 'object'
+      ? (chains.chains as Record<string, unknown>)
+      : {};
+
+  const lines = [`Hook chains: ${enabled ? 'enabled' : 'disabled'} (v${version})`];
+  const eventNames = new Set<string>(HOOK_EVENTS);
+  for (const key of Object.keys(chainMap)) {
+    eventNames.add(key);
+  }
+  let hasEntries = false;
+  for (const eventName of eventNames) {
+    const entries = Array.isArray(chainMap[eventName])
+      ? (chainMap[eventName] as unknown[])
+      : [];
+    if (!entries.length) {
+      continue;
+    }
+    hasEntries = true;
+    lines.push(`- ${eventName}: ${entries.length} chained`);
+    entries.forEach((entry, index) => {
+      const command = extractChainCommand(entry);
+      const redacted = command ? redactString(command, replacements) : 'unknown';
+      const snippet =
+        redacted.length > 120 ? `${redacted.slice(0, 120)}…` : redacted;
+      lines.push(`  ${index + 1}. ${snippet}`);
+    });
+  }
+  if (!hasEntries) {
+    lines.push('Hook chains: none');
+  }
+  return lines;
 }
 
 async function readScoreDebugEntry(
@@ -756,6 +887,15 @@ export async function activate(context: vscode.ExtensionContext) {
   const improveThreadingCommand = vscode.commands.registerCommand(
     'threadAtlas.improveThreading',
     async () => {
+      const lockEnabled = vscode.workspace
+        .getConfiguration('threadAtlas')
+        .get<boolean>('threading.lockLearnedModel', false);
+      if (lockEnabled && learnedModel) {
+        vscode.window.showWarningMessage(
+          'Thread Atlas: Learned model is locked. Unlock it to retrain or replace.',
+        );
+        return;
+      }
       const result = await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
@@ -845,11 +985,86 @@ export async function activate(context: vscode.ExtensionContext) {
     },
   );
 
+  const toggleModelLockCommand = vscode.commands.registerCommand(
+    'threadAtlas.toggleModelLock',
+    async () => {
+      const configuration = vscode.workspace.getConfiguration('threadAtlas');
+      const current = configuration.get<boolean>('threading.lockLearnedModel', false);
+      await configuration.update(
+        'threading.lockLearnedModel',
+        !current,
+        vscode.ConfigurationTarget.Global,
+      );
+      vscode.window.showInformationMessage(
+        `Thread Atlas: Learned model ${current ? 'unlocked' : 'locked'}.`,
+      );
+    },
+  );
+
+  const resetLearnedModelCommand = vscode.commands.registerCommand(
+    'threadAtlas.resetLearnedModel',
+    async () => {
+      const modelPath = path.join(
+        context.globalStorageUri.fsPath,
+        'model',
+        'gp-model.json',
+      );
+      try {
+        await fs.unlink(modelPath);
+      } catch {
+        // ignore if missing
+      }
+      learnedModel = null;
+      stateManager.setLearnedScorer(undefined);
+      await vscode.workspace
+        .getConfiguration('threadAtlas')
+        .update('threading.mode', 'baseline', vscode.ConfigurationTarget.Global);
+      vscode.window.showInformationMessage(
+        'Thread Atlas: Learned model reset. Baseline restored.',
+      );
+      await refreshState();
+    },
+  );
+
   const diagnosticReportCommand = vscode.commands.registerCommand(
     'threadAtlas.diagnosticReport',
     async () => {
       const hooksConfig = await readHooksConfig(hooksPath);
       const hookStatus = summarizeHookStatus(hooksConfig.hooksRoot, runnerCommand);
+      const hooksLocation =
+        path.resolve(hooksPath) === path.resolve(getDefaultHooksPath())
+          ? 'global'
+          : 'project';
+      const hookChainsPath = path.join(
+        context.globalStorageUri.fsPath,
+        'hook-chains.json',
+      );
+      const hooksRaw =
+        hooksConfig.raw && hooksConfig.raw.trim().length > 0
+          ? hooksConfig.raw
+          : await readFileIfExists(hooksPath);
+      const hookChainsRaw = await readFileIfExists(hookChainsPath);
+      let hookChainsParsed: Record<string, unknown> | null = null;
+      if (hookChainsRaw) {
+        try {
+          hookChainsParsed = JSON.parse(hookChainsRaw) as Record<string, unknown>;
+        } catch {
+          hookChainsParsed = null;
+        }
+      }
+
+      const replacements: Array<[string, string]> = [
+        [context.globalStorageUri.fsPath, '<globalStorage>'],
+        [runnerPath, '<runnerPath>'],
+        [process.execPath, '<nodePath>'],
+        [os.homedir(), '~'],
+      ];
+      const hooksJsonDisplay = formatJsonForReport(hooksRaw, replacements);
+      const hookChainsDisplay = formatJsonForReport(hookChainsRaw, replacements);
+      const hookChainsSummary = summarizeHookChains(
+        hookChainsParsed,
+        replacements,
+      );
       const events = await readAllEvents(context.globalStorageUri.fsPath);
       const lastEventTs = events
         .map((event) => event.ts)
@@ -868,6 +1083,9 @@ export async function activate(context: vscode.ExtensionContext) {
       const mode = vscode.workspace
         .getConfiguration('threadAtlas')
         .get<ThreadingMode>('threading.mode', 'baseline');
+      const lockEnabled = vscode.workspace
+        .getConfiguration('threadAtlas')
+        .get<boolean>('threading.lockLearnedModel', false);
       const learnedEnabled =
         mode === 'learned' && Boolean(learnedModel?.metrics.accepted);
 
@@ -877,11 +1095,26 @@ export async function activate(context: vscode.ExtensionContext) {
         '',
         `Platform: ${process.platform} ${process.arch}`,
         `Hooks path: ${hooksPath}`,
+        `Hooks location: ${hooksLocation}`,
+        `Hooks file present: ${hooksRaw ? 'yes' : 'no'}`,
+        `Hook chains path: ${hookChainsPath}`,
         `Runner command: ${runnerCommand}`,
+        `Node path: ${process.execPath}`,
+        `Runner path: ${runnerPath || 'n/a'}`,
+        `THREAD_ATLAS_DATA_DIR: ${process.env.THREAD_ATLAS_DATA_DIR ?? 'unset'}`,
+        `Global storage dir: ${context.globalStorageUri.fsPath}`,
         `Hooks installed: ${Object.values(hookStatus).every(Boolean)}`,
         ...Object.entries(hookStatus).map(
           ([eventName, installed]) => `  - ${eventName}: ${installed ? 'OK' : 'missing'}`,
         ),
+        '',
+        ...hookChainsSummary,
+        '',
+        'hooks.json (paths redacted):',
+        hooksJsonDisplay,
+        '',
+        'hook-chains.json (paths redacted):',
+        hookChainsDisplay,
         '',
         `Events captured: ${events.length}`,
         `Last event timestamp: ${lastEventTs ?? 'n/a'}`,
@@ -894,6 +1127,7 @@ export async function activate(context: vscode.ExtensionContext) {
         `Link gate: ${JSON.stringify(baselineConfig.linkGate)}`,
         '',
         `Threading mode: ${mode}`,
+        `Model locked: ${lockEnabled}`,
         `Learned enabled: ${learnedEnabled}`,
         `Training actions (move_session): ${trainingStats.moveActions}`,
         `Training examples: ${trainingStats.examples}`,
@@ -958,8 +1192,12 @@ export async function activate(context: vscode.ExtensionContext) {
       const mode = vscode.workspace
         .getConfiguration('threadAtlas')
         .get<ThreadingMode>('threading.mode', 'baseline');
+      const lockEnabled = vscode.workspace
+        .getConfiguration('threadAtlas')
+        .get<boolean>('threading.lockLearnedModel', false);
       const modelStatus = {
         mode,
+        lockEnabled,
         learned: learnedModel
           ? {
               accepted: learnedModel.metrics.accepted,
@@ -990,6 +1228,10 @@ export async function activate(context: vscode.ExtensionContext) {
         await vscode.commands.executeCommand('threadAtlas.revertToBaseline');
       }, async () => {
         await vscode.commands.executeCommand('threadAtlas.viewLearnedFormula');
+      }, async () => {
+        await vscode.commands.executeCommand('threadAtlas.toggleModelLock');
+      }, async () => {
+        await vscode.commands.executeCommand('threadAtlas.resetLearnedModel');
       }, modelStatus);
     },
   );
@@ -1272,6 +1514,8 @@ export async function activate(context: vscode.ExtensionContext) {
     improveThreadingCommand,
     revertThreadingCommand,
     viewLearnedFormulaCommand,
+    toggleModelLockCommand,
+    resetLearnedModelCommand,
     diagnosticReportCommand,
     openThreadDetailsCommand,
     explainThreadCommand,

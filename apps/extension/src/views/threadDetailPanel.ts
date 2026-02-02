@@ -56,6 +56,7 @@ export function buildResumeText(thread: Thread, sessions: Session[] = []): strin
 
 export type ModelStatus = {
   mode: 'baseline' | 'learned';
+  lockEnabled?: boolean;
   learned?: {
     accepted: boolean;
     trainedAt?: string;
@@ -74,6 +75,8 @@ export async function openThreadDetailPanel(
   onImprove?: () => Promise<void>,
   onRevert?: () => Promise<void>,
   onViewFormula?: () => Promise<void>,
+  onToggleLock?: () => Promise<void>,
+  onResetModel?: () => Promise<void>,
   modelStatus?: ModelStatus,
 ) {
   const panel = vscode.window.createWebviewPanel(
@@ -115,6 +118,8 @@ export async function openThreadDetailPanel(
         learnedStatus.trainedAt ? ` • ${escapeHtml(learnedStatus.trainedAt)}` : ''
       } • Holdout ${learnedStatus.holdoutAccuracy?.toFixed?.(2) ?? 'n/a'}`
     : 'Learned: Not trained';
+  const lockLine = `Model locked: ${modelStatus?.lockEnabled ? 'Yes' : 'No'}`;
+  const lockLabel = modelStatus?.lockEnabled ? 'Unlock Model' : 'Lock Model';
 
   panel.webview.html = `
     <!DOCTYPE html>
@@ -235,6 +240,9 @@ export async function openThreadDetailPanel(
           <div class="summary">
             ${learnedLine}
           </div>
+          <div class="summary">
+            ${lockLine}
+          </div>
           ${
             learnedStatus
               ? `<div class="summary">Training data: ${
@@ -244,6 +252,10 @@ export async function openThreadDetailPanel(
                 } pairwise</div>`
               : ''
           }
+          <div class="actions">
+            <button id="lock" class="secondary">${lockLabel}</button>
+            <button id="reset" class="secondary">Reset Learned Model</button>
+          </div>
         </div>
         <div class="section">
           <h2>Sessions</h2>
@@ -270,6 +282,12 @@ export async function openThreadDetailPanel(
           document.getElementById('formula').addEventListener('click', () => {
             vscode.postMessage({ command: 'formula' });
           });
+          document.getElementById('lock').addEventListener('click', () => {
+            vscode.postMessage({ command: 'lock' });
+          });
+          document.getElementById('reset').addEventListener('click', () => {
+            vscode.postMessage({ command: 'reset' });
+          });
           document.getElementById('refresh').addEventListener('click', () => {
             vscode.postMessage({ command: 'refresh' });
           });
@@ -292,6 +310,8 @@ export async function openThreadDetailPanel(
         onImprove,
         onRevert,
         onViewFormula,
+        onToggleLock,
+        onResetModel,
         modelStatus,
       );
     }
@@ -306,6 +326,12 @@ export async function openThreadDetailPanel(
     }
     if (message?.command === 'formula' && onViewFormula) {
       await onViewFormula();
+    }
+    if (message?.command === 'lock' && onToggleLock) {
+      await onToggleLock();
+    }
+    if (message?.command === 'reset' && onResetModel) {
+      await onResetModel();
     }
   });
 }

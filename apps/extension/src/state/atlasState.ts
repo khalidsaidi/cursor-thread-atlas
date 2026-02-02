@@ -929,10 +929,13 @@ export class AtlasStateManager {
         session.confidence = assignedThreadId ? 1 : undefined;
       }
 
+      const lowConfidence = session.confidenceLabel === 'low';
       const shouldLogDebug =
         !previous ||
         previous.threadId !== assignedThreadId ||
-        previous.lastEventAt !== session.lastEventAt;
+        previous.lastEventAt !== session.lastEventAt ||
+        (lowConfidence && previous?.confidenceLabel !== 'low') ||
+        (lowConfidence && previous?.scoreGap !== session.scoreGap);
       if (shouldLogDebug) {
         const topCandidates = candidateScores.slice(0, 3).map((candidate) => ({
           threadId: candidate.thread.threadId,
@@ -947,6 +950,8 @@ export class AtlasStateManager {
           assignedThreadId,
           bestScore: session.bestScore,
           secondBestScore: session.secondBestScore,
+          scoreGap: session.scoreGap,
+          confidenceLabel: session.confidenceLabel,
           candidates: topCandidates,
         });
       }

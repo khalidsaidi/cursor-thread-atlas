@@ -34,6 +34,8 @@
     "onCommand:threadAtlas.explainThread",
     "onCommand:threadAtlas.revertToBaseline",
     "onCommand:threadAtlas.viewLearnedFormula",
+    "onCommand:threadAtlas.toggleModelLock",
+    "onCommand:threadAtlas.resetLearnedModel",
     "onCommand:threadAtlas.diagnosticReport"
   ],
   "main": "./dist/extension.js",
@@ -145,6 +147,14 @@
         "title": "Thread Atlas: View Learned Formula"
       },
       {
+        "command": "threadAtlas.toggleModelLock",
+        "title": "Thread Atlas: Toggle Model Lock"
+      },
+      {
+        "command": "threadAtlas.resetLearnedModel",
+        "title": "Thread Atlas: Reset Learned Model"
+      },
+      {
         "command": "threadAtlas.diagnosticReport",
         "title": "Thread Atlas: Diagnostic Report"
       }
@@ -221,6 +231,11 @@
           "enum": ["baseline", "learned"],
           "default": "baseline",
           "description": "Thread assignment mode. Learned requires a trained model."
+        },
+        "threadAtlas.threading.lockLearnedModel": {
+          "type": "boolean",
+          "default": false,
+          "description": "Prevent replacing the current learned model until unlocked."
         }
       }
     }
@@ -234,6 +249,7 @@
     "watch:esbuild": "node esbuild.js --watch",
     "watch:tsc": "tsc --noEmit --watch --project tsconfig.json",
     "package": "pnpm run prepare:hook-runner && pnpm run check-types && pnpm run lint && node esbuild.js --production",
+    "package:vsix": "pnpm run package && node -e \"require('fs').mkdirSync('dist',{recursive:true})\" && pnpm dlx @vscode/vsce package --no-dependencies --out dist/cursor-thread-atlas.vsix && node -e \"console.log('VSIX: '+require('path').join(process.cwd(),'dist','cursor-thread-atlas.vsix'))\"",
     "compile-tests": "tsc -p . --outDir out",
     "watch-tests": "tsc -p . -w --outDir out",
     "pretest": "pnpm run compile-tests && pnpm run compile && pnpm run lint",
