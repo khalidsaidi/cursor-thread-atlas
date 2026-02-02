@@ -35,6 +35,10 @@ export type Session = {
     fileOverlap: number;
     sameProject: number;
     pinned: number;
+    threadStatusActive: number;
+    sessionTimeOfDay: number;
+    threadSizeLog: number;
+    continuation: number;
   };
   tags?: string[];
   touchedFiles: string[];

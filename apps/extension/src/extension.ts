@@ -11,6 +11,9 @@ import type { Session, Thread } from './state/types';
 import { AtlasStateManager } from './state/atlasState';
 import { ThreadAtlasTreeProvider } from './views/threadAtlasTree';
 import { buildResumeText, openThreadDetailPanel } from './views/threadDetailPanel';
+import { trainGpModel } from './gp/learnThreading';
+import type { GpModel, ThreadingMode } from './gp/types';
+import { evaluateProgram, type FeatureVector } from './gp/engine';
 
 async function ensureStorageFolders(context: vscode.ExtensionContext) {
   await vscode.workspace.fs.createDirectory(context.globalStorageUri);
@@ -54,6 +57,82 @@ function buildRunnerCommand(nodePath: string, runnerPath: string, dataDir: strin
   return `"${nodePath}" "${runnerPath}" --data-dir "${dataDir}"`;
 }
 
+type BaselineConfig = {
+  version: number;
+  threshold: number;
+  weights: FeatureVector;
+};
+
+const DEFAULT_BASELINE_CONFIG: BaselineConfig = {
+  version: 1,
+  threshold: 0.3,
+  weights: {
+    textSim: 0.45,
+    sameProject: 0.25,
+    recency: 0.15,
+    fileOverlap: 0.1,
+    pinned: 0.05,
+    threadStatusActive: 0,
+    sessionTimeOfDay: 0,
+    threadSizeLog: 0,
+    continuation: 0,
+  },
+};
+
+async function loadBaselineConfig(dataDir: string): Promise<BaselineConfig> {
+  const baselinePath = path.join(dataDir, 'model', 'baseline.json');
+  try {
+    const raw = await fs.readFile(baselinePath, 'utf8');
+    const parsed = JSON.parse(raw) as BaselineConfig;
+    if (!parsed || typeof parsed !== 'object' || !parsed.weights) {
+      return DEFAULT_BASELINE_CONFIG;
+    }
+    return {
+      version: typeof parsed.version === 'number' ? parsed.version : 1,
+      threshold:
+        typeof parsed.threshold === 'number' ? parsed.threshold : DEFAULT_BASELINE_CONFIG.threshold,
+      weights: { ...DEFAULT_BASELINE_CONFIG.weights, ...parsed.weights },
+    };
+  } catch {
+    return DEFAULT_BASELINE_CONFIG;
+  }
+}
+
+function baselineScore(features: FeatureVector, config: BaselineConfig): number {
+  const score =
+    config.weights.textSim * features.textSim +
+    config.weights.sameProject * features.sameProject +
+    config.weights.recency * features.recency +
+    config.weights.fileOverlap * features.fileOverlap +
+    config.weights.pinned * features.pinned +
+    config.weights.threadStatusActive * features.threadStatusActive +
+    config.weights.sessionTimeOfDay * features.sessionTimeOfDay +
+    config.weights.threadSizeLog * features.threadSizeLog +
+    config.weights.continuation * features.continuation;
+  return Math.max(0, Math.min(1, score));
+}
+
+async function loadGpModel(dataDir: string): Promise<GpModel | null> {
+  const modelPath = path.join(dataDir, 'model', 'gp-model.json');
+  try {
+    const raw = await fs.readFile(modelPath, 'utf8');
+    const parsed = JSON.parse(raw) as GpModel;
+    if (!parsed || typeof parsed !== 'object' || !parsed.program) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function buildLearnedScorer(model: GpModel) {
+  return (features: FeatureVector) => {
+    const score = evaluateProgram(model.program, features);
+    return Math.max(0, Math.min(1, score));
+  };
+}
+
 async function readHooksConfig(hooksPath: string) {
   try {
     const raw = await vscode.workspace.fs.readFile(vscode.Uri.file(hooksPath));
@@ -75,6 +154,30 @@ async function readHooksConfig(hooksPath: string) {
     }
     throw error;
   }
+}
+
+async function readScoreDebugEntry(
+  dataDir: string,
+  sessionId: string,
+): Promise<Record<string, unknown> | null> {
+  const debugPath = path.join(dataDir, 'state', 'score-debug.jsonl');
+  try {
+    const raw = await fs.readFile(debugPath, 'utf8');
+    const lines = raw.split('\n').filter((line) => line.trim().length > 0);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      try {
+        const parsed = JSON.parse(lines[i]) as Record<string, unknown>;
+        if (parsed.sessionId === sessionId) {
+          return parsed;
+        }
+      } catch {
+        continue;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 function extractCommands(value: unknown): string[] {
@@ -245,6 +348,13 @@ export async function activate(context: vscode.ExtensionContext) {
   const stateManager = await AtlasStateManager.create(
     context.globalStorageUri.fsPath,
   );
+  let learnedModel = await loadGpModel(context.globalStorageUri.fsPath);
+  if (learnedModel?.metrics.accepted) {
+    stateManager.setLearnedScorer(buildLearnedScorer(learnedModel));
+  }
+  const config = vscode.workspace.getConfiguration('threadAtlas');
+  const initialMode = config.get<ThreadingMode>('threading.mode', 'baseline');
+  stateManager.setThreadingMode(initialMode);
   await stateManager.refreshFromEvents();
 
   let runnerPath = '';
@@ -296,6 +406,16 @@ export async function activate(context: vscode.ExtensionContext) {
       statusBarItem.command = 'threadAtlas.installHooks';
     }
   }
+
+  const configListener = vscode.workspace.onDidChangeConfiguration((event) => {
+    if (event.affectsConfiguration('threadAtlas.threading.mode')) {
+      const mode = vscode.workspace
+        .getConfiguration('threadAtlas')
+        .get<ThreadingMode>('threading.mode', 'baseline');
+      stateManager.setThreadingMode(mode);
+      refreshState().catch(() => undefined);
+    }
+  });
 
   async function refreshState() {
     await stateManager.refreshFromEvents();
@@ -493,6 +613,56 @@ export async function activate(context: vscode.ExtensionContext) {
     },
   );
 
+  const improveThreadingCommand = vscode.commands.registerCommand(
+    'threadAtlas.improveThreading',
+    async () => {
+      const model = await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: 'Thread Atlas: Learning threading model',
+          cancellable: false,
+        },
+        async () =>
+          trainGpModel(context.globalStorageUri.fsPath, {
+            populationSize: 200,
+            generations: 200,
+            maxDepth: 6,
+            maxNodes: 60,
+            seed: 42,
+            minExamples: 25,
+            holdoutFraction: 0.2,
+            acceptanceMargin: 0.02,
+          }),
+      );
+
+      if (!model) {
+        vscode.window.showWarningMessage(
+          'Thread Atlas: Not enough training examples yet (need at least 25).',
+        );
+        return;
+      }
+
+      learnedModel = model;
+      if (model.metrics.accepted) {
+        stateManager.setLearnedScorer(buildLearnedScorer(model));
+        const mode = vscode.workspace
+          .getConfiguration('threadAtlas')
+          .get<ThreadingMode>('threading.mode', 'baseline');
+        if (mode === 'learned') {
+          await refreshState();
+        }
+      }
+
+      vscode.window.showInformationMessage(
+        `Thread Atlas: Learned model ${
+          model.metrics.accepted ? 'accepted' : 'saved (not better than baseline)'
+        }. Holdout: ${model.metrics.holdoutAccuracy.toFixed(
+          2,
+        )}, baseline: ${model.metrics.baselineAccuracy.toFixed(2)}.`,
+      );
+    },
+  );
+
   const openThreadDetailsCommand = vscode.commands.registerCommand(
     'threadAtlas.openThreadDetails',
     async (threadId?: string) => {
@@ -509,7 +679,100 @@ export async function activate(context: vscode.ExtensionContext) {
         vscode.window.showInformationMessage(
           'Thread resume copied to clipboard.',
         );
+      }, async () => {
+        await vscode.commands.executeCommand(
+          'threadAtlas.explainThread',
+          thread.threadId,
+        );
       });
+    },
+  );
+
+  const explainThreadCommand = vscode.commands.registerCommand(
+    'threadAtlas.explainThread',
+    async (threadId?: string) => {
+      const thread =
+        threadId && typeof threadId === 'string'
+          ? stateManager.getThread(threadId)
+          : await pickThread();
+      if (!thread) {
+        return;
+      }
+      const sessions = stateManager
+        .getSessionsForThread(thread.threadId)
+        .slice()
+        .sort((a, b) => b.lastEventAt.localeCompare(a.lastEventAt));
+      const latest = sessions[0];
+      if (!latest || !latest.scoreFeatures) {
+        vscode.window.showInformationMessage(
+          'Thread Atlas: No scoring data available for this thread yet.',
+        );
+        return;
+      }
+
+      const mode = vscode.workspace
+        .getConfiguration('threadAtlas')
+        .get<ThreadingMode>('threading.mode', 'baseline');
+      const baselineConfig = await loadBaselineConfig(
+        context.globalStorageUri.fsPath,
+      );
+      const acceptedModel = learnedModel?.metrics.accepted ? learnedModel : null;
+
+      const scorer =
+        mode === 'learned' && acceptedModel
+          ? (features: FeatureVector) => evaluateProgram(acceptedModel.program, features)
+          : (features: FeatureVector) => baselineScore(features, baselineConfig);
+
+      const baseScore = scorer(latest.scoreFeatures as FeatureVector);
+      const featureEntries = Object.entries(latest.scoreFeatures);
+      const contributions = featureEntries.map(([key, value]) => {
+        if (mode === 'learned' && acceptedModel) {
+          const modified = { ...(latest.scoreFeatures as FeatureVector) };
+          (modified as Record<string, number>)[key] = 0;
+          const delta = baseScore - scorer(modified);
+          return { key, contribution: delta };
+        }
+        const weight =
+          (baselineConfig.weights as Record<string, number>)[key] ?? 0;
+        return { key, contribution: weight * value };
+      });
+
+      contributions.sort(
+        (a, b) => Math.abs(b.contribution) - Math.abs(a.contribution),
+      );
+
+      const debugEntry = await readScoreDebugEntry(
+        context.globalStorageUri.fsPath,
+        latest.sessionId,
+      );
+      const candidates = Array.isArray(debugEntry?.candidates)
+        ? (debugEntry?.candidates as Array<{
+            threadId?: string;
+            title?: string;
+            score?: number;
+          }>)
+        : [];
+
+      outputChannel.clear();
+      outputChannel.appendLine(`Thread: ${thread.title}`);
+      outputChannel.appendLine(`Mode: ${mode}`);
+      outputChannel.appendLine(`Session: ${latest.sessionId}`);
+      outputChannel.appendLine(`Score: ${baseScore.toFixed(3)}`);
+      outputChannel.appendLine('Top feature contributions:');
+      for (const contribution of contributions.slice(0, 5)) {
+        outputChannel.appendLine(
+          `- ${contribution.key}: ${contribution.contribution.toFixed(3)}`,
+        );
+      }
+      if (candidates.length > 0) {
+        outputChannel.appendLine('Top alternatives:');
+        for (const candidate of candidates.slice(0, 3)) {
+          outputChannel.appendLine(
+            `- ${candidate.title ?? candidate.threadId}: ${candidate.score?.toFixed?.(3) ?? 'n/a'}`,
+          );
+        }
+      }
+      outputChannel.show(true);
     },
   );
 
@@ -700,7 +963,9 @@ export async function activate(context: vscode.ExtensionContext) {
     openThreadsCommand,
     refreshCommand,
     simulateCommand,
+    improveThreadingCommand,
     openThreadDetailsCommand,
+    explainThreadCommand,
     openSessionDetailsCommand,
     resumeThreadCommand,
     moveSessionCommand,
@@ -712,6 +977,7 @@ export async function activate(context: vscode.ExtensionContext) {
     pauseThreadCommand,
     markThreadActiveCommand,
     showEventDetailsCommand,
+    configListener,
     treeView,
     outputChannel,
     statusBarItem,

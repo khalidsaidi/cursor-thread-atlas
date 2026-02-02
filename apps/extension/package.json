@@ -29,7 +29,9 @@
     "onCommand:threadAtlas.unpinThread",
     "onCommand:threadAtlas.markThreadDone",
     "onCommand:threadAtlas.pauseThread",
-    "onCommand:threadAtlas.markThreadActive"
+    "onCommand:threadAtlas.markThreadActive",
+    "onCommand:threadAtlas.improveThreading",
+    "onCommand:threadAtlas.explainThread"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -122,12 +124,25 @@
       {
         "command": "threadAtlas.markThreadActive",
         "title": "Thread Atlas: Mark Thread Active"
+      },
+      {
+        "command": "threadAtlas.improveThreading",
+        "title": "Thread Atlas: Improve Threading (Learn)"
+      },
+      {
+        "command": "threadAtlas.explainThread",
+        "title": "Thread Atlas: Why This Thread?"
       }
     ],
     "menus": {
       "view/item/context": [
         {
           "command": "threadAtlas.openThreadDetails",
+          "when": "view == threadAtlasView && viewItem == threadAtlas.thread",
+          "group": "navigation"
+        },
+        {
+          "command": "threadAtlas.explainThread",
           "when": "view == threadAtlasView && viewItem == threadAtlas.thread",
           "group": "navigation"
         },
@@ -182,6 +197,17 @@
           "group": "navigation"
         }
       ]
+    },
+    "configuration": {
+      "title": "Thread Atlas",
+      "properties": {
+        "threadAtlas.threading.mode": {
+          "type": "string",
+          "enum": ["baseline", "learned"],
+          "default": "baseline",
+          "description": "Thread assignment mode. Learned requires a trained model."
+        }
+      }
     }
   },
   "scripts": {

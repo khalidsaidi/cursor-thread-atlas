@@ -29,6 +29,10 @@ const DEFAULT_BASELINE_CONFIG = {
     recency: 0.15,
     fileOverlap: 0.1,
     pinned: 0.05,
+    threadStatusActive: 0,
+    sessionTimeOfDay: 0,
+    threadSizeLog: 0,
+    continuation: 0,
   },
 };
 const STOPWORDS = new Set([
@@ -113,6 +117,10 @@ type ScoreFeatures = {
   fileOverlap: number;
   sameProject: number;
   pinned: number;
+  threadStatusActive: number;
+  sessionTimeOfDay: number;
+  threadSizeLog: number;
+  continuation: number;
 };
 
 type ThreadScore = {
@@ -120,6 +128,8 @@ type ThreadScore = {
   score: number;
   features: ScoreFeatures;
 };
+
+type ThreadingMode = 'baseline' | 'learned';
 
 type BaselineConfig = {
   version: number;
@@ -206,7 +216,14 @@ async function loadBaselineConfig(dataDir: string): Promise<BaselineConfig> {
     ) {
       throw new Error('Invalid baseline config');
     }
-    return parsed;
+    return {
+      version: typeof parsed.version === 'number' ? parsed.version : 1,
+      threshold: parsed.threshold,
+      weights: {
+        ...DEFAULT_BASELINE_CONFIG.weights,
+        ...parsed.weights,
+      },
+    };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
       // fall back to defaults if invalid
@@ -351,6 +368,7 @@ function computeScoreFeatures(
   session: Session,
   thread: Thread,
   now: Date,
+  activeThreadId?: string,
 ): ScoreFeatures {
   const sessionText = `${session.titleCandidate} ${session.summary}`.trim();
   const threadText = thread.textBlob ?? `${thread.title} ${thread.summary}`.trim();
@@ -364,12 +382,30 @@ function computeScoreFeatures(
   const recency = recencyBoost(thread.lastActivityAt, now);
   const overlap = fileOverlap(session.touchedFiles, thread.recentFiles ?? []);
   const pinned = thread.pinned ? 1 : 0;
+  const threadStatusActive = thread.status === 'active' ? 1 : 0;
+  const sessionTimeOfDay = (() => {
+    const date = new Date(session.startedAt || session.lastEventAt);
+    if (Number.isNaN(date.getTime())) {
+      return 0;
+    }
+    return date.getHours() / 23;
+  })();
+  const threadSizeLog = (() => {
+    const size = thread.sessionIds.length;
+    return Math.min(1, Math.log1p(size) / Math.log1p(50));
+  })();
+  const continuation =
+    activeThreadId && activeThreadId === thread.threadId ? 1 : 0;
   return {
     textSim: textScore,
     recency,
     fileOverlap: overlap,
     sameProject,
     pinned,
+    threadStatusActive,
+    sessionTimeOfDay,
+    threadSizeLog,
+    continuation,
   };
 }
 
@@ -384,7 +420,11 @@ function scoreWithConfig(
       config.weights.sameProject * features.sameProject +
       config.weights.recency * features.recency +
       config.weights.fileOverlap * features.fileOverlap +
-      config.weights.pinned * features.pinned) *
+      config.weights.pinned * features.pinned +
+      config.weights.threadStatusActive * features.threadStatusActive +
+      config.weights.sessionTimeOfDay * features.sessionTimeOfDay +
+      config.weights.threadSizeLog * features.threadSizeLog +
+      config.weights.continuation * features.continuation) *
     statusPenalty;
   return Math.max(0, Math.min(1, score));
 }
@@ -394,13 +434,15 @@ function scoreSessionThread(
   thread: Thread,
   now: Date,
   config: BaselineConfig,
+  activeThreadId?: string,
+  mode: ThreadingMode = 'baseline',
+  learnedScorer?: (features: ScoreFeatures) => number,
 ): ThreadScore {
-  const features = computeScoreFeatures(session, thread, now);
-  return {
-    thread,
-    features,
-    score: scoreWithConfig(features, config, thread.status),
-  };
+  const features = computeScoreFeatures(session, thread, now, activeThreadId);
+  const baselineScore = scoreWithConfig(features, config, thread.status);
+  const score =
+    mode === 'learned' && learnedScorer ? learnedScorer(features) : baselineScore;
+  return { thread, features, score };
 }
 
 function computeConfidence(scores: ThreadScore[], picked: ThreadScore): number {
@@ -421,6 +463,10 @@ function emptyFeatures(): ScoreFeatures {
     fileOverlap: 0,
     sameProject: 0,
     pinned: 0,
+    threadStatusActive: 0,
+    sessionTimeOfDay: 0,
+    threadSizeLog: 0,
+    continuation: 0,
   };
 }
 
@@ -429,10 +475,23 @@ function buildCandidateScores(
   threads: Iterable<Thread>,
   now: Date,
   config: BaselineConfig,
+  activeThreadId?: string,
+  mode: ThreadingMode = 'baseline',
+  learnedScorer?: (features: ScoreFeatures) => number,
 ): ThreadScore[] {
   const scores: ThreadScore[] = [];
   for (const thread of threads) {
-    scores.push(scoreSessionThread(session, thread, now, config));
+    scores.push(
+      scoreSessionThread(
+        session,
+        thread,
+        now,
+        config,
+        activeThreadId,
+        mode,
+        learnedScorer,
+      ),
+    );
   }
   return scores.sort((a, b) => b.score - a.score);
 }
@@ -607,6 +666,8 @@ export class AtlasStateManager {
   private sessions: Session[] = [];
   private threads: Thread[] = [];
   private baselineConfig: BaselineConfig = DEFAULT_BASELINE_CONFIG;
+  private threadingMode: ThreadingMode = 'baseline';
+  private learnedScorer?: (features: ScoreFeatures) => number;
   private index: IndexState = {
     version: STATE_VERSION,
     updatedAt: new Date().toISOString(),
@@ -663,6 +724,14 @@ export class AtlasStateManager {
     return this.sessions
       .filter((session) => session.threadId === threadId)
       .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  }
+
+  setThreadingMode(mode: ThreadingMode) {
+    this.threadingMode = mode;
+  }
+
+  setLearnedScorer(scorer?: (features: ScoreFeatures) => number) {
+    this.learnedScorer = scorer;
   }
 
   async refreshFromEvents() {
@@ -755,6 +824,9 @@ export class AtlasStateManager {
         threads.values(),
         now,
         baselineConfig,
+        this.index.activeThreadId,
+        this.threadingMode,
+        this.learnedScorer,
       );
 
       const best = candidateScores[0];
@@ -942,6 +1014,9 @@ export class AtlasStateManager {
       this.threads,
       now,
       this.baselineConfig,
+      this.index.activeThreadId,
+      this.threadingMode,
+      this.learnedScorer,
     );
     const chosen = candidateScores.find(
       (candidate) => candidate.thread.threadId === chosenThreadId,

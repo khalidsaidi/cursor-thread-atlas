@@ -58,6 +58,7 @@ export async function openThreadDetailPanel(
   thread: Thread,
   sessions: Session[],
   onResume: (text: string) => Promise<void>,
+  onExplain?: () => Promise<void>,
 ) {
   const panel = vscode.window.createWebviewPanel(
     'threadAtlas.threadDetail',
@@ -197,6 +198,7 @@ export async function openThreadDetailPanel(
         <div class="summary">${escapeHtml(thread.summary)}</div>
         <div class="actions">
           <button id="resume">Copy Resume</button>
+          <button id="explain" class="secondary">Why this thread?</button>
           <button id="refresh" class="secondary">Refresh</button>
         </div>
         <div class="section">
@@ -212,6 +214,9 @@ export async function openThreadDetailPanel(
           document.getElementById('resume').addEventListener('click', () => {
             vscode.postMessage({ command: 'resume' });
           });
+          document.getElementById('explain').addEventListener('click', () => {
+            vscode.postMessage({ command: 'explain' });
+          });
           document.getElementById('refresh').addEventListener('click', () => {
             vscode.postMessage({ command: 'refresh' });
           });
@@ -226,7 +231,10 @@ export async function openThreadDetailPanel(
     }
     if (message?.command === 'refresh') {
       panel.dispose();
-      await openThreadDetailPanel(thread, sessions, onResume);
+      await openThreadDetailPanel(thread, sessions, onResume, onExplain);
+    }
+    if (message?.command === 'explain' && onExplain) {
+      await onExplain();
     }
   });
 }

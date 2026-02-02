@@ -1,5 +1,9 @@
 {
   "name": "@thread-atlas/gp",
   "version": "0.0.0",
-  "private": true
+  "private": true,
+  "scripts": {
+    "lint": "eslint src",
+    "typecheck": "tsc --noEmit"
+  }
 }

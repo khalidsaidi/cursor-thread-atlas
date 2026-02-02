@@ -290,7 +290,15 @@ export class ThreadAtlasTreeProvider
           2,
         )}, sameProject=${session.scoreFeatures.sameProject.toFixed(
           2,
-        )}, pinned=${session.scoreFeatures.pinned.toFixed(2)}`,
+        )}, pinned=${session.scoreFeatures.pinned.toFixed(
+          2,
+        )}, statusActive=${session.scoreFeatures.threadStatusActive.toFixed(
+          2,
+        )}, timeOfDay=${session.scoreFeatures.sessionTimeOfDay.toFixed(
+          2,
+        )}, threadSize=${session.scoreFeatures.threadSizeLog.toFixed(
+          2,
+        )}, continuation=${session.scoreFeatures.continuation.toFixed(2)}`,
       );
     }
     this.outputChannel.clear();

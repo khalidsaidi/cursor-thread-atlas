@@ -116,7 +116,6 @@ describe('AtlasStateManager cross-repo simulation', () => {
     const threadId = threads[0]?.threadId;
     const allAssigned = sessions.every((session) => session.threadId === threadId);
     if (threads.length !== 1 || !allAssigned) {
-      // eslint-disable-next-line no-console
       console.log('Score debug:', JSON.stringify(debugLines, null, 2));
     }
 
