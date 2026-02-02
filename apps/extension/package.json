@@ -16,6 +16,8 @@
     "onCommand:threadAtlas.installHooks",
     "onCommand:threadAtlas.uninstallHooks",
     "onCommand:threadAtlas.openAuditLog",
+    "onCommand:threadAtlas.refresh",
+    "onCommand:threadAtlas.simulateHooks",
     "onCommand:threadAtlas.openThreads"
   ],
   "main": "./dist/extension.js",
@@ -53,6 +55,14 @@
       {
         "command": "threadAtlas.openAuditLog",
         "title": "Thread Atlas: Open Audit Log"
+      },
+      {
+        "command": "threadAtlas.refresh",
+        "title": "Thread Atlas: Refresh"
+      },
+      {
+        "command": "threadAtlas.simulateHooks",
+        "title": "Thread Atlas: Simulate Hook Payloads"
       },
       {
         "command": "threadAtlas.openThreads",

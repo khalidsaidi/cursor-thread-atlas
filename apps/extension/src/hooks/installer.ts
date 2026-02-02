@@ -9,9 +9,15 @@ export const HOOK_EVENTS = [
   'stop',
 ] as const;
 
-export type HookChainEntry = {
+export type HookItem = {
   command: string;
+  [key: string]: unknown;
+};
+
+export type HookChainEntry = {
+  item: HookItem | string;
   baseDir?: string;
+  command?: string;
 };
 
 export type HookChainsFile = {
@@ -32,57 +38,83 @@ export type HookUninstallOptions = {
   runnerCommand: string;
 };
 
+export type HooksConfigFile = {
+  version: number;
+  hooks: Record<string, HookItem[] | (HookItem | string)[]>;
+};
+
 export function getDefaultHooksPath() {
   return path.join(os.homedir(), '.cursor', 'hooks.json');
 }
 
-function extractCommands(value: unknown): string[] {
+function normalizeHookItem(value: unknown): HookItem | string | null {
   if (typeof value === 'string') {
-    return [value];
-  }
-  if (Array.isArray(value)) {
-    return value
-      .map((item) => {
-        if (typeof item === 'string') {
-          return item;
-        }
-        if (item && typeof item === 'object' && 'command' in item) {
-          const command = (item as { command?: unknown }).command;
-          return typeof command === 'string' ? command : undefined;
-        }
-        return undefined;
-      })
-      .filter((item): item is string => Boolean(item));
+    return value;
   }
   if (value && typeof value === 'object' && 'command' in value) {
     const command = (value as { command?: unknown }).command;
-    return typeof command === 'string' ? [command] : [];
+    if (typeof command === 'string') {
+      return value as HookItem;
+    }
   }
-  return [];
+  return null;
+}
+
+function normalizeHookItems(value: unknown): (HookItem | string)[] {
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => normalizeHookItem(item))
+      .filter((item): item is HookItem | string => Boolean(item));
+  }
+  const single = normalizeHookItem(value);
+  return single ? [single] : [];
+}
+
+function getHookCommand(item: HookItem | string | undefined): string | undefined {
+  if (!item) {
+    return undefined;
+  }
+  if (typeof item === 'string') {
+    return item;
+  }
+  return typeof item.command === 'string' ? item.command : undefined;
 }
 
 async function loadHooksFile(hooksPath: string) {
   try {
     const raw = await fs.readFile(hooksPath, 'utf8');
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const hooksRoot =
-      parsed && typeof parsed.hooks === 'object' && parsed.hooks
-        ? (parsed.hooks as Record<string, unknown>)
-        : parsed;
-    return { config: parsed, hooksRoot, usesNestedHooks: hooksRoot !== parsed };
+    if (parsed && typeof parsed === 'object' && 'hooks' in parsed) {
+      const hooks = (parsed as { hooks?: unknown }).hooks;
+      if (!hooks || typeof hooks !== 'object') {
+        throw new Error('Invalid hooks.json: hooks must be an object');
+      }
+      return {
+        config: {
+          version:
+            typeof (parsed as { version?: unknown }).version === 'number'
+              ? ((parsed as { version?: unknown }).version as number)
+              : 1,
+          hooks: hooks as HooksConfigFile['hooks'],
+        },
+      };
+    }
+
+    return {
+      config: {
+        version: 1,
+        hooks: parsed as HooksConfigFile['hooks'],
+      },
+    };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      const config: Record<string, unknown> = {};
-      return { config, hooksRoot: config, usesNestedHooks: false };
+      return { config: { version: 1, hooks: {} } };
     }
     throw error;
   }
 }
 
-async function writeHooksFile(
-  hooksPath: string,
-  config: Record<string, unknown>,
-) {
+async function writeHooksFile(hooksPath: string, config: HooksConfigFile) {
   await fs.mkdir(path.dirname(hooksPath), { recursive: true });
   await fs.writeFile(hooksPath, JSON.stringify(config, null, 2), 'utf8');
 }
@@ -101,7 +133,6 @@ async function loadHookChains(dataDir: string): Promise<HookChainsFile> {
     return parsed;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      // invalid JSON should bubble up to prevent overwriting.
       throw error;
     }
     return { version: 1, enabled: true, chains: {} };
@@ -117,81 +148,79 @@ async function writeHookChains(dataDir: string, chains: HookChainsFile) {
 function addChainEntries(
   chains: HookChainsFile,
   eventName: string,
-  commands: string[],
+  items: (HookItem | string)[],
   baseDir: string,
 ) {
   if (!chains.chains[eventName]) {
     chains.chains[eventName] = [];
   }
-  for (const command of commands) {
-    const exists = chains.chains[eventName].some(
-      (entry) => entry.command === command,
-    );
+  for (const item of items) {
+    const command = getHookCommand(item);
+    const exists = chains.chains[eventName].some((entry) => {
+      if (entry.item && typeof entry.item === 'object') {
+        const existingCommand = getHookCommand(entry.item);
+        return existingCommand && existingCommand === command;
+      }
+      if (entry.command) {
+        return entry.command === command;
+      }
+      return false;
+    });
     if (!exists) {
-      chains.chains[eventName].push({ command, baseDir });
+      chains.chains[eventName].push({ item, baseDir, command });
     }
   }
 }
 
 export async function installHooks(options: HookInstallOptions) {
   const hooksPath = options.hooksPath ?? getDefaultHooksPath();
-  const { config, hooksRoot } = await loadHooksFile(hooksPath);
+  const { config } = await loadHooksFile(hooksPath);
   const chains = await loadHookChains(options.dataDir);
   chains.enabled = true;
 
   for (const eventName of HOOK_EVENTS) {
-    const existingCommands = extractCommands(hooksRoot[eventName]);
-    const filteredCommands = existingCommands.filter(
-      (command) => command !== options.runnerCommand,
+    const existingItems = normalizeHookItems(config.hooks[eventName]);
+    const filteredItems = existingItems.filter(
+      (item) => getHookCommand(item) !== options.runnerCommand,
     );
-    if (filteredCommands.length > 0) {
-      addChainEntries(chains, eventName, filteredCommands, path.dirname(hooksPath));
+
+    if (filteredItems.length > 0) {
+      addChainEntries(chains, eventName, filteredItems, path.dirname(hooksPath));
     }
-    hooksRoot[eventName] = options.runnerCommand;
+
+    config.hooks[eventName] = [{ command: options.runnerCommand }];
   }
 
-  if (
-    config &&
-    typeof config === 'object' &&
-    'hooks' in config &&
-    typeof (config as { hooks?: unknown }).hooks === 'object'
-  ) {
-    (config as { hooks?: Record<string, unknown> }).hooks = hooksRoot;
-  }
-
+  config.version = 1;
   await writeHooksFile(hooksPath, config);
   await writeHookChains(options.dataDir, chains);
 }
 
 export async function uninstallHooks(options: HookUninstallOptions) {
   const hooksPath = options.hooksPath ?? getDefaultHooksPath();
-  const { config, hooksRoot } = await loadHooksFile(hooksPath);
+  const { config } = await loadHooksFile(hooksPath);
   const chains = await loadHookChains(options.dataDir);
 
   for (const eventName of HOOK_EVENTS) {
     const chainEntries = chains.chains[eventName] ?? [];
     if (chainEntries.length > 0) {
-      const originalCommands = chainEntries.map((entry) => entry.command);
-      hooksRoot[eventName] =
-        originalCommands.length === 1 ? originalCommands[0] : originalCommands;
+      config.hooks[eventName] = chainEntries.map((entry) => entry.item);
+      continue;
+    }
+
+    const currentItems = normalizeHookItems(config.hooks[eventName]);
+    const remaining = currentItems.filter(
+      (item) => getHookCommand(item) !== options.runnerCommand,
+    );
+    if (remaining.length > 0) {
+      config.hooks[eventName] = remaining;
     } else {
-      const currentCommands = extractCommands(hooksRoot[eventName]);
-      if (currentCommands.includes(options.runnerCommand)) {
-        delete hooksRoot[eventName];
-      }
+      delete config.hooks[eventName];
     }
   }
 
   chains.enabled = false;
-
-  if (
-    config &&
-    typeof config === 'object' &&
-    'hooks' in config &&
-    typeof (config as { hooks?: unknown }).hooks === 'object'
-  ) {
-    (config as { hooks?: Record<string, unknown> }).hooks = hooksRoot;
-  }
+  config.version = 1;
 
   await writeHooksFile(hooksPath, config);
   await writeHookChains(options.dataDir, chains);

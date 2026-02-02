@@ -15,7 +15,10 @@ describe('installHooks', () => {
       hooksPath,
       JSON.stringify(
         {
-          beforeSubmitPrompt: 'echo before',
+          version: 1,
+          hooks: {
+            beforeSubmitPrompt: [{ command: 'echo before' }],
+          },
         },
         null,
         2,
@@ -25,16 +28,17 @@ describe('installHooks', () => {
 
     await installHooks({ hooksPath, dataDir, runnerCommand });
 
-    const updated = JSON.parse(await fs.readFile(hooksPath, 'utf8')) as Record<
-      string,
-      unknown
-    >;
-    expect(updated.beforeSubmitPrompt).toBe(runnerCommand);
+    const updated = JSON.parse(await fs.readFile(hooksPath, 'utf8')) as {
+      hooks: Record<string, { command: string }[]>;
+      version: number;
+    };
+    expect(updated.version).toBe(1);
+    expect(updated.hooks.beforeSubmitPrompt[0].command).toBe(runnerCommand);
 
     const chains = JSON.parse(
       await fs.readFile(path.join(dataDir, 'hook-chains.json'), 'utf8'),
-    ) as { chains: Record<string, { command: string }[]> };
+    ) as { chains: Record<string, { item: { command: string } }[]> };
 
-    expect(chains.chains.beforeSubmitPrompt[0].command).toBe('echo before');
+    expect(chains.chains.beforeSubmitPrompt[0].item.command).toBe('echo before');
   });
 });

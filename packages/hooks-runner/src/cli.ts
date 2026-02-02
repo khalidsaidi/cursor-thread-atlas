@@ -4,10 +4,23 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { appendErrorLog, processHookPayload } from './runner';
 
-type HookChainEntry = {
+type HookItem = {
   command: string;
-  baseDir?: string;
+  [key: string]: unknown;
 };
+
+type HookChainEntry =
+  | {
+      command: string;
+      baseDir?: string;
+      item?: HookItem | string;
+    }
+  | {
+      item: HookItem | string;
+      baseDir?: string;
+      command?: string;
+    }
+  | string;
 
 type HookChainsFile = {
   version: 1;
@@ -56,14 +69,42 @@ async function readChainsFile(dataDir: string): Promise<HookChainsFile | null> {
   }
 }
 
+function extractCommand(entry: HookChainEntry): string | null {
+  if (typeof entry === 'string') {
+    return entry;
+  }
+  if ('command' in entry && typeof entry.command === 'string') {
+    return entry.command;
+  }
+  if ('item' in entry) {
+    const item = entry.item;
+    if (typeof item === 'string') {
+      return item;
+    }
+    if (item && typeof item === 'object' && 'command' in item) {
+      const command = (item as { command?: unknown }).command;
+      return typeof command === 'string' ? command : null;
+    }
+  }
+  return null;
+}
+
+function extractBaseDir(entry: HookChainEntry): string | undefined {
+  if (typeof entry === 'string') {
+    return undefined;
+  }
+  return 'baseDir' in entry ? entry.baseDir : undefined;
+}
+
 function runHookCommand(
-  entry: HookChainEntry,
+  command: string,
   payload: string,
+  baseDir?: string,
 ): Promise<{ stdout: string; stderr: string; code: number | null }> {
   return new Promise((resolve) => {
-    const child = spawn(entry.command, {
+    const child = spawn(command, {
       shell: true,
-      cwd: entry.baseDir || process.cwd(),
+      cwd: baseDir || process.cwd(),
       env: process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -96,12 +137,16 @@ async function runChainedHooks(
 ): Promise<string[]> {
   const outputs: string[] = [];
   for (const entry of entries) {
+    const command = extractCommand(entry);
+    if (!command) {
+      continue;
+    }
     try {
-      const result = await runHookCommand(entry, payload);
+      const result = await runHookCommand(command, payload, extractBaseDir(entry));
       if (result.code !== 0) {
         await appendErrorLog(
           dataDir,
-          `hook chain failed (${entry.command}) exit=${result.code} stderr=${result.stderr.trim()}`,
+          `hook chain failed (${command}) exit=${result.code} stderr=${result.stderr.trim()}`,
         );
         continue;
       }
@@ -111,7 +156,7 @@ async function runChainedHooks(
     } catch (error) {
       await appendErrorLog(
         dataDir,
-        `hook chain error (${entry.command}): ${
+        `hook chain error (${command}): ${
           error instanceof Error ? error.message : String(error)
         }`,
       );

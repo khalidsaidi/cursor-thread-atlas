@@ -1,3 +1,5 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
 import * as vscode from 'vscode';
 import {
   HOOK_EVENTS,
@@ -34,11 +36,10 @@ async function copyRunnerToGlobalStorage(context: vscode.ExtensionContext) {
 }
 
 function buildRunnerCommand(nodePath: string, runnerPath: string, dataDir: string) {
-  const command = `"${nodePath}" "${runnerPath}" --data-dir "${dataDir}"`;
   if (process.platform === 'win32') {
-    return `cmd /c ${command}`;
+    return `cmd /c "${nodePath}" "${runnerPath}" --data-dir "${dataDir}"`;
   }
-  return command;
+  return `"${nodePath}" "${runnerPath}" --data-dir "${dataDir}"`;
 }
 
 async function readHooksConfig(hooksPath: string) {
@@ -94,6 +95,62 @@ async function areHooksInstalled(hooksPath: string, runnerCommand: string) {
   return HOOK_EVENTS.every((eventName) =>
     extractCommands(hooksRoot[eventName]).includes(runnerCommand),
   );
+}
+
+async function writeSimulatedEvents(globalStoragePath: string) {
+  const conversationId = `sim-${Date.now()}`;
+  const threadDir = path.join(globalStoragePath, 'threads', conversationId);
+  await fs.mkdir(threadDir, { recursive: true });
+  const eventsPath = path.join(threadDir, 'events.jsonl');
+  const now = new Date();
+  const events = [
+    {
+      id: `sim-${Date.now()}-1`,
+      ts: new Date(now.getTime()).toISOString(),
+      hook_event_name: 'beforeSubmitPrompt',
+      conversation_id: conversationId,
+      workspace_roots: [vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''],
+      prompt: {
+        text: 'Simulated prompt: draft a hook installer design.',
+        length: 49,
+        truncated: false,
+      },
+    },
+    {
+      id: `sim-${Date.now()}-2`,
+      ts: new Date(now.getTime() + 1000).toISOString(),
+      hook_event_name: 'afterAgentResponse',
+      conversation_id: conversationId,
+      response: {
+        text: 'Simulated response: outline chaining strategy and JSONL storage.',
+        length: 70,
+        truncated: false,
+      },
+    },
+    {
+      id: `sim-${Date.now()}-3`,
+      ts: new Date(now.getTime() + 2000).toISOString(),
+      hook_event_name: 'afterFileEdit',
+      conversation_id: conversationId,
+      file_edit: {
+        file_path: 'apps/extension/src/extension.ts',
+        edits_count: 1,
+        chars_added: 120,
+        chars_removed: 20,
+      },
+    },
+    {
+      id: `sim-${Date.now()}-4`,
+      ts: new Date(now.getTime() + 3000).toISOString(),
+      hook_event_name: 'stop',
+      conversation_id: conversationId,
+      status: 'completed',
+      loop_count: 2,
+    },
+  ];
+  const lines = events.map((event) => `${JSON.stringify(event)}\n`).join('');
+  await fs.appendFile(eventsPath, lines, 'utf8');
+  return conversationId;
 }
 
 export async function activate(context: vscode.ExtensionContext) {
@@ -218,6 +275,32 @@ export async function activate(context: vscode.ExtensionContext) {
     },
   );
 
+  const refreshCommand = vscode.commands.registerCommand(
+    'threadAtlas.refresh',
+    () => {
+      treeProvider.refresh();
+    },
+  );
+
+  const simulateCommand = vscode.commands.registerCommand(
+    'threadAtlas.simulateHooks',
+    async () => {
+      if (context.extensionMode !== vscode.ExtensionMode.Development) {
+        vscode.window.showInformationMessage(
+          'Thread Atlas: Simulate Hook Payloads is available only in development mode.',
+        );
+        return;
+      }
+      const conversationId = await writeSimulatedEvents(
+        context.globalStorageUri.fsPath,
+      );
+      treeProvider.refresh();
+      vscode.window.showInformationMessage(
+        `Simulated hook events written for ${conversationId}.`,
+      );
+    },
+  );
+
   const showEventDetailsCommand = vscode.commands.registerCommand(
     'threadAtlas.showEventDetails',
     (event) => {
@@ -231,6 +314,8 @@ export async function activate(context: vscode.ExtensionContext) {
     uninstallCommand,
     openAuditLogCommand,
     openThreadsCommand,
+    refreshCommand,
+    simulateCommand,
     showEventDetailsCommand,
     treeView,
     outputChannel,
