@@ -251,6 +251,23 @@ async function writeRedactionConfig(
   await vscode.workspace.fs.writeFile(configPath, Buffer.from(content, 'utf8'));
 }
 
+async function readBuildInfo(
+  context: vscode.ExtensionContext,
+): Promise<{ version?: string; commit?: string; builtAt?: string }> {
+  const buildInfoPath = path.join(context.extensionPath, 'build-info.json');
+  try {
+    const raw = await fs.readFile(buildInfoPath, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      version: typeof parsed.version === 'string' ? parsed.version : undefined,
+      commit: typeof parsed.commit === 'string' ? parsed.commit : undefined,
+      builtAt: typeof parsed.builtAt === 'string' ? parsed.builtAt : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
 function compileExtraPatterns(patterns: string[]): RegExp[] {
   const compiled: RegExp[] = [];
   for (const pattern of patterns) {
@@ -1334,6 +1351,9 @@ export async function activate(context: vscode.ExtensionContext) {
         replacements,
         redactionSettings,
       );
+      const buildInfo = await readBuildInfo(context);
+      const extensionVersion =
+        context.extension.packageJSON?.version ?? buildInfo.version ?? 'unknown';
       const events = await readAllEvents(context.globalStorageUri.fsPath);
       const lastEventTs = events
         .map((event) => event.ts)
@@ -1361,6 +1381,10 @@ export async function activate(context: vscode.ExtensionContext) {
       const lines = [
         'Thread Atlas Diagnostic Report',
         `Timestamp: ${new Date().toISOString()}`,
+        '',
+        `Extension version: ${extensionVersion}`,
+        `Build commit: ${buildInfo.commit ?? 'n/a'}`,
+        `Build time: ${buildInfo.builtAt ?? 'n/a'}`,
         '',
         `Platform: ${process.platform} ${process.arch}`,
         `Hooks path: ${hooksPath}`,

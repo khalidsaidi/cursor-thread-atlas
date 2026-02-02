@@ -4,6 +4,11 @@
   "description": "Threads across projects for Cursor",
   "version": "0.0.1",
   "publisher": "khalidsaidi",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/khalidsaidi/cursor-thread-atlas",
+    "directory": "apps/extension"
+  },
   "engines": {
     "vscode": "^1.108.1"
   },
@@ -277,11 +282,12 @@
     "vscode:prepublish": "pnpm run package",
     "build": "pnpm run compile",
     "prepare:hook-runner": "pnpm -C ../../packages/hooks-runner run build && node scripts/copy-hook-runner.cjs",
-    "compile": "pnpm run prepare:hook-runner && pnpm run check-types && pnpm run lint && node esbuild.js",
+    "build-info": "node scripts/write-build-info.cjs",
+    "compile": "pnpm run build-info && pnpm run prepare:hook-runner && pnpm run check-types && pnpm run lint && node esbuild.js",
     "watch": "npm-run-all -p watch:*",
     "watch:esbuild": "node esbuild.js --watch",
     "watch:tsc": "tsc --noEmit --watch --project tsconfig.json",
-    "package": "pnpm run prepare:hook-runner && pnpm run check-types && pnpm run lint && node esbuild.js --production",
+    "package": "pnpm run build-info && pnpm run prepare:hook-runner && pnpm run check-types && pnpm run lint && node esbuild.js --production",
     "package:vsix": "pnpm run package && node -e \"require('fs').mkdirSync('dist',{recursive:true})\" && pnpm dlx @vscode/vsce package --no-dependencies --out dist/cursor-thread-atlas.vsix && node -e \"console.log('VSIX: '+require('path').join(process.cwd(),'dist','cursor-thread-atlas.vsix'))\"",
     "compile-tests": "tsc -p . --outDir out",
     "watch-tests": "tsc -p . -w --outDir out",
