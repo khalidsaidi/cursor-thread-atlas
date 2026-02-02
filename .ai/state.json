@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
-  "status": "setup-always-visible",
-  "notes": "Always show Setup root so Advanced actions remain accessible; WSL install gate still enforced.",
+  "status": "wsl-appdata-parse",
+  "notes": "Hardened Windows APPDATA parsing for WSL hook installs; Setup root always visible.",
   "updatedAt": "2026-02-02"
 }
