@@ -2,7 +2,7 @@
 import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { appendErrorLog, processHookPayload } from './runner';
+import { appendErrorLog, processHookPayload, type RedactionOptions } from './runner';
 
 type HookItem = {
   command: string;
@@ -66,6 +66,29 @@ async function readChainsFile(dataDir: string): Promise<HookChainsFile | null> {
     return parsed;
   } catch {
     return null;
+  }
+}
+
+async function readRedactionConfig(
+  dataDir: string,
+): Promise<RedactionOptions | undefined> {
+  const configPath = path.join(dataDir, 'state', 'redaction.json');
+  try {
+    const raw = await fs.readFile(configPath, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const truncationLength =
+      typeof parsed.truncationLength === 'number'
+        ? parsed.truncationLength
+        : undefined;
+    const extraPatterns = Array.isArray(parsed.extraPatterns)
+      ? parsed.extraPatterns.filter((item): item is string => typeof item === 'string')
+      : undefined;
+    return {
+      truncationLength,
+      extraPatterns,
+    };
+  } catch {
+    return undefined;
   }
 }
 
@@ -204,7 +227,8 @@ async function main() {
     return;
   }
 
-  const { normalized } = await processHookPayload(payload, dataDir);
+  const redactionConfig = await readRedactionConfig(dataDir);
+  const { normalized } = await processHookPayload(payload, dataDir, redactionConfig);
   const eventName = args.event || normalized.hook_event_name;
 
   const chainsFile = await readChainsFile(dataDir);

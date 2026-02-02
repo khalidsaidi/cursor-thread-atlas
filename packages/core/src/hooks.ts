@@ -70,12 +70,55 @@ export type NormalizedHookEvent = {
 };
 
 const DEFAULT_TRUNCATE_LIMIT = 4000;
+const DEFAULT_REDACTION_PATTERNS: RegExp[] = [
+  /AIza[0-9A-Za-z\-_]{10,}/g,
+  /ya29\.[0-9A-Za-z\-_]+/g,
+  /ghp_[A-Za-z0-9]{20,}/g,
+  /github_pat_[A-Za-z0-9_]{20,}/g,
+  /sk-[A-Za-z0-9]{20,}/g,
+  /xox[baprs]-[0-9A-Za-z-]{10,}/g,
+];
 
-function truncateText(text: string, limit: number): TextPreview {
-  if (text.length <= limit) {
-    return { text, length: text.length, truncated: false };
+function buildExtraPatterns(patterns?: string[]): RegExp[] {
+  if (!patterns || patterns.length === 0) {
+    return [];
   }
-  return { text: text.slice(0, limit), length: text.length, truncated: true };
+  const compiled: RegExp[] = [];
+  for (const pattern of patterns) {
+    if (!pattern || typeof pattern !== 'string') {
+      continue;
+    }
+    try {
+      compiled.push(new RegExp(pattern, 'g'));
+    } catch {
+      continue;
+    }
+  }
+  return compiled;
+}
+
+function redactText(text: string, extraPatterns?: string[]): string {
+  let result = text;
+  for (const pattern of DEFAULT_REDACTION_PATTERNS) {
+    result = result.replace(pattern, '[REDACTED_TOKEN]');
+  }
+  for (const pattern of buildExtraPatterns(extraPatterns)) {
+    result = result.replace(pattern, '[REDACTED_TOKEN]');
+  }
+  return result;
+}
+
+function truncateText(
+  text: string,
+  limit: number,
+  originalLength?: number,
+): TextPreview {
+  const length = typeof originalLength === 'number' ? originalLength : text.length;
+  const truncated = length > limit;
+  if (text.length <= limit) {
+    return { text, length, truncated };
+  }
+  return { text: text.slice(0, limit), length, truncated };
 }
 
 function pickStringField(
@@ -136,11 +179,19 @@ function extractEditLengths(edit: unknown): { added: number; removed: number } {
 
 export function normalizeHookEvent(
   input: unknown,
-  options?: { truncateLimit?: number },
+  options?: {
+    truncateLimit?: number;
+    truncationLength?: number;
+    extraPatterns?: string[];
+  },
 ): NormalizedHookEvent {
   const ts = new Date().toISOString();
   const id = globalThis.crypto?.randomUUID?.() ?? `evt_${Date.now()}`;
-  const truncateLimit = options?.truncateLimit ?? DEFAULT_TRUNCATE_LIMIT;
+  const truncateLimit =
+    options?.truncateLimit ??
+    options?.truncationLength ??
+    DEFAULT_TRUNCATE_LIMIT;
+  const extraPatterns = options?.extraPatterns;
   const record = (input && typeof input === 'object'
     ? (input as Record<string, unknown>)
     : {}) as Record<string, unknown>;
@@ -178,12 +229,22 @@ export function normalizeHookEvent(
   const parsed = knownParse.data;
   switch (parsed.hook_event_name) {
     case 'beforeSubmitPrompt': {
-      const promptPreview = truncateText(parsed.prompt, truncateLimit);
+      const redacted = redactText(parsed.prompt, extraPatterns);
+      const promptPreview = truncateText(
+        redacted,
+        truncateLimit,
+        parsed.prompt.length,
+      );
       normalized.prompt = promptPreview;
       break;
     }
     case 'afterAgentResponse': {
-      const responsePreview = truncateText(parsed.text, truncateLimit);
+      const redacted = redactText(parsed.text, extraPatterns);
+      const responsePreview = truncateText(
+        redacted,
+        truncateLimit,
+        parsed.text.length,
+      );
       normalized.response = responsePreview;
       break;
     }
@@ -198,8 +259,9 @@ export function normalizeHookEvent(
           charsRemoved += removed;
         }
       }
+      const redactedPath = redactText(parsed.file_path, extraPatterns);
       normalized.file_edit = {
-        file_path: parsed.file_path,
+        file_path: redactedPath,
         edits_count: edits?.length,
         chars_added: edits ? charsAdded : undefined,
         chars_removed: edits ? charsRemoved : undefined,

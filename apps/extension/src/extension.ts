@@ -197,7 +197,80 @@ async function readFileIfExists(filePath: string): Promise<string | null> {
   }
 }
 
-function redactString(value: string, replacements: Array<[string, string]>): string {
+type RedactionSettings = {
+  extraPatterns: string[];
+  truncationLength: number;
+};
+
+const DEFAULT_REDACTION_TRUNCATION = 4000;
+const DEFAULT_REDACTION_PATTERNS: RegExp[] = [
+  /AIza[0-9A-Za-z\-_]{10,}/g,
+  /ya29\.[0-9A-Za-z\-_]+/g,
+  /ghp_[A-Za-z0-9]{20,}/g,
+  /github_pat_[A-Za-z0-9_]{20,}/g,
+  /sk-[A-Za-z0-9]{20,}/g,
+  /xox[baprs]-[0-9A-Za-z-]{10,}/g,
+];
+
+function getRedactionSettings(): RedactionSettings {
+  const config = vscode.workspace.getConfiguration('threadAtlas');
+  const extraPatterns =
+    config.get<string[]>('redaction.extraPatterns') ?? [];
+  const truncationLength = config.get<number>(
+    'redaction.truncationLength',
+    DEFAULT_REDACTION_TRUNCATION,
+  );
+  return {
+    extraPatterns,
+    truncationLength:
+      typeof truncationLength === 'number' && truncationLength > 0
+        ? truncationLength
+        : DEFAULT_REDACTION_TRUNCATION,
+  };
+}
+
+async function writeRedactionConfig(
+  context: vscode.ExtensionContext,
+  settings?: RedactionSettings,
+) {
+  const payload = settings ?? getRedactionSettings();
+  const configPath = vscode.Uri.joinPath(
+    context.globalStorageUri,
+    'state',
+    'redaction.json',
+  );
+  const content = JSON.stringify(
+    {
+      version: 1,
+      truncationLength: payload.truncationLength,
+      extraPatterns: payload.extraPatterns,
+    },
+    null,
+    2,
+  );
+  await vscode.workspace.fs.writeFile(configPath, Buffer.from(content, 'utf8'));
+}
+
+function compileExtraPatterns(patterns: string[]): RegExp[] {
+  const compiled: RegExp[] = [];
+  for (const pattern of patterns) {
+    if (!pattern || typeof pattern !== 'string') {
+      continue;
+    }
+    try {
+      compiled.push(new RegExp(pattern, 'g'));
+    } catch {
+      continue;
+    }
+  }
+  return compiled;
+}
+
+function redactString(
+  value: string,
+  replacements: Array<[string, string]>,
+  settings: RedactionSettings,
+): string {
   let result = value;
   for (const [from, to] of replacements) {
     if (!from) {
@@ -205,18 +278,14 @@ function redactString(value: string, replacements: Array<[string, string]>): str
     }
     result = result.split(from).join(to);
   }
-  const tokenPatterns: RegExp[] = [
-    /AIza[0-9A-Za-z\-_]{10,}/g,
-    /ya29\.[0-9A-Za-z\-_]+/g,
-    /ghp_[A-Za-z0-9]{20,}/g,
-    /github_pat_[A-Za-z0-9_]{20,}/g,
-    /sk-[A-Za-z0-9]{20,}/g,
-    /xox[baprs]-[0-9A-Za-z-]{10,}/g,
-  ];
-  for (const pattern of tokenPatterns) {
+  for (const pattern of DEFAULT_REDACTION_PATTERNS) {
     result = result.replace(pattern, '[REDACTED_TOKEN]');
   }
-  const maxLength = 400;
+  const extra = compileExtraPatterns(settings.extraPatterns);
+  for (const pattern of extra) {
+    result = result.replace(pattern, '[REDACTED_TOKEN]');
+  }
+  const maxLength = settings.truncationLength;
   if (result.length > maxLength) {
     const originalLength = result.length;
     result = `${result.slice(0, maxLength)}…[truncated ${
@@ -229,18 +298,19 @@ function redactString(value: string, replacements: Array<[string, string]>): str
 function sanitizeForReport(
   value: unknown,
   replacements: Array<[string, string]>,
+  settings: RedactionSettings,
 ): unknown {
   if (typeof value === 'string') {
-    return redactString(value, replacements);
+    return redactString(value, replacements, settings);
   }
   if (Array.isArray(value)) {
-    return value.map((item) => sanitizeForReport(item, replacements));
+    return value.map((item) => sanitizeForReport(item, replacements, settings));
   }
   if (value && typeof value === 'object') {
     const record = value as Record<string, unknown>;
     const next: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(record)) {
-      next[key] = sanitizeForReport(item, replacements);
+      next[key] = sanitizeForReport(item, replacements, settings);
     }
     return next;
   }
@@ -250,16 +320,17 @@ function sanitizeForReport(
 function formatJsonForReport(
   raw: string | null,
   replacements: Array<[string, string]>,
+  settings: RedactionSettings,
 ): string {
   if (!raw) {
     return 'not found';
   }
   try {
     const parsed = JSON.parse(raw) as unknown;
-    const sanitized = sanitizeForReport(parsed, replacements);
+    const sanitized = sanitizeForReport(parsed, replacements, settings);
     return JSON.stringify(sanitized, null, 2);
   } catch {
-    return redactString(raw, replacements);
+    return redactString(raw, replacements, settings);
   }
 }
 
@@ -290,6 +361,7 @@ function extractChainCommand(entry: unknown): string | undefined {
 function summarizeHookChains(
   chainFile: Record<string, unknown> | null,
   replacements: Array<[string, string]>,
+  settings: RedactionSettings,
 ): string[] {
   if (!chainFile) {
     return ['Hook chains: not found'];
@@ -324,7 +396,9 @@ function summarizeHookChains(
     lines.push(`- ${eventName}: ${entries.length} chained`);
     entries.forEach((entry, index) => {
       const command = extractChainCommand(entry);
-      const redacted = command ? redactString(command, replacements) : 'unknown';
+      const redacted = command
+        ? redactString(command, replacements, settings)
+        : 'unknown';
       const snippet =
         redacted.length > 120 ? `${redacted.slice(0, 120)}…` : redacted;
       lines.push(`  ${index + 1}. ${snippet}`);
@@ -645,6 +719,15 @@ export async function activate(context: vscode.ExtensionContext) {
   console.log('Cursor Thread Atlas extension is now active.');
 
   await ensureStorageFolders(context);
+  try {
+    await writeRedactionConfig(context);
+  } catch (error) {
+    vscode.window.showErrorMessage(
+      `Thread Atlas: Failed to write redaction config. ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
 
   const stateManager = await AtlasStateManager.create(
     context.globalStorageUri.fsPath,
@@ -716,6 +799,12 @@ export async function activate(context: vscode.ExtensionContext) {
         .get<ThreadingMode>('threading.mode', 'baseline');
       stateManager.setThreadingMode(mode);
       refreshState().catch(() => undefined);
+    }
+    if (
+      event.affectsConfiguration('threadAtlas.redaction.extraPatterns') ||
+      event.affectsConfiguration('threadAtlas.redaction.truncationLength')
+    ) {
+      writeRedactionConfig(context).catch(() => undefined);
     }
   });
 
@@ -1223,17 +1312,27 @@ export async function activate(context: vscode.ExtensionContext) {
         }
       }
 
+      const redactionSettings = getRedactionSettings();
       const replacements: Array<[string, string]> = [
         [context.globalStorageUri.fsPath, '<globalStorage>'],
         [runnerPath, '<runnerPath>'],
         [process.execPath, '<nodePath>'],
         [os.homedir(), '~'],
       ];
-      const hooksJsonDisplay = formatJsonForReport(hooksRaw, replacements);
-      const hookChainsDisplay = formatJsonForReport(hookChainsRaw, replacements);
+      const hooksJsonDisplay = formatJsonForReport(
+        hooksRaw,
+        replacements,
+        redactionSettings,
+      );
+      const hookChainsDisplay = formatJsonForReport(
+        hookChainsRaw,
+        replacements,
+        redactionSettings,
+      );
       const hookChainsSummary = summarizeHookChains(
         hookChainsParsed,
         replacements,
+        redactionSettings,
       );
       const events = await readAllEvents(context.globalStorageUri.fsPath);
       const lastEventTs = events

@@ -7,12 +7,18 @@ export type HookProcessResult = {
   eventsPath: string;
 };
 
+export type RedactionOptions = {
+  truncateLimit?: number;
+  truncationLength?: number;
+  extraPatterns?: string[];
+};
+
 export async function processHookPayload(
   payload: unknown,
   dataDir: string,
-  truncateLimit?: number,
+  options?: RedactionOptions,
 ): Promise<HookProcessResult> {
-  const normalized = normalizeHookEvent(payload, { truncateLimit });
+  const normalized = normalizeHookEvent(payload, options);
   const conversationId = normalized.conversation_id || 'unknown';
   const threadDir = path.join(dataDir, 'threads', conversationId);
   await fs.mkdir(threadDir, { recursive: true });

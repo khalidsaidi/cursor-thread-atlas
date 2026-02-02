@@ -256,6 +256,19 @@
           "type": "boolean",
           "default": false,
           "description": "Prevent replacing the current learned model until unlocked."
+        },
+        "threadAtlas.redaction.extraPatterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional regex patterns to redact from stored events and diagnostics."
+        },
+        "threadAtlas.redaction.truncationLength": {
+          "type": "number",
+          "default": 4000,
+          "description": "Maximum characters to store or display before truncation."
         }
       }
     }

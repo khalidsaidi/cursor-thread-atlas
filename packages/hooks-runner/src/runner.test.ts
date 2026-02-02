@@ -14,7 +14,9 @@ describe('processHookPayload', () => {
       edits: [{ old: 'secret', new: 'redacted' }],
     };
 
-    const result = await processHookPayload(payload, tempDir, 1000);
+    const result = await processHookPayload(payload, tempDir, {
+      truncationLength: 1000,
+    });
     const logged = await fs.readFile(result.eventsPath, 'utf8');
 
     expect(logged).toContain('afterFileEdit');
