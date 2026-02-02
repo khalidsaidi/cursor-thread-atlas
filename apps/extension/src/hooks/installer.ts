@@ -69,6 +69,35 @@ function getCandidateHooksPaths(): string[] {
 }
 
 export async function getDefaultHooksPath() {
+  const home = os.homedir();
+  const cursorServerDir = path.join(home, '.cursor-server', 'data', 'User');
+  try {
+    await fs.stat(cursorServerDir);
+    return path.join(cursorServerDir, 'hooks.json');
+  } catch {
+    // ignore
+  }
+
+  const cursorUserDirs = [
+    path.join(home, '.config', 'Cursor', 'User'),
+    path.join(home, 'Library', 'Application Support', 'Cursor', 'User'),
+    path.join(
+      process.env.APPDATA || path.join(home, 'AppData', 'Roaming'),
+      'Cursor',
+      'User',
+    ),
+  ];
+
+  for (const dir of cursorUserDirs) {
+    try {
+      await fs.stat(dir);
+      return path.join(dir, 'hooks.json');
+    } catch {
+      continue;
+    }
+  }
+
+  // Fall back to any existing hooks.json, otherwise legacy path
   const candidates = getCandidateHooksPaths();
   for (const candidate of candidates) {
     try {
@@ -79,19 +108,7 @@ export async function getDefaultHooksPath() {
     }
   }
 
-  // Prefer Cursor server user dir if it exists
-  const cursorServerDir = path.join(
-    os.homedir(),
-    '.cursor-server',
-    'data',
-    'User',
-  );
-  try {
-    await fs.stat(cursorServerDir);
-    return path.join(cursorServerDir, 'hooks.json');
-  } catch {
-    return candidates[candidates.length - 1];
-  }
+  return path.join(home, '.cursor', 'hooks.json');
 }
 
 function normalizeHookItem(value: unknown): HookItem | string | null {
