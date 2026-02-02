@@ -23,3 +23,4 @@
 - 2026-02-02: Added advanced setup panel links and command palette shortcut.
 - 2026-02-02: Added Cursor hooks path auto-detection for global user dir.
 - 2026-02-02: Prioritized Cursor server hooks.json over legacy ~/.cursor path.
+- 2026-02-02: Added automated tests for hooks.json path resolution priority.
