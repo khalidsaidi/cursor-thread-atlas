@@ -6,3 +6,6 @@
 - 2026-02-01: Generated VS Code extension scaffold in apps/extension with esbuild bundler and pnpm; updated activation event + hello command; verified build locally.
 - 2026-02-02: Ignored .cursor workspace data and removed it from tracking.
 - 2026-02-02: Scaffolded dashboard with Vite + Tailwind + shadcn, added baseline routes and libs, and verified build.
+- 2026-02-02: Implemented core hook event normalization + sanitization and hooks runner CLI with JSONL logging + chaining.
+- 2026-02-02: Added extension hook installer/uninstaller with chain preservation, status bar, and runner deployment.
+- 2026-02-02: Added Thread Atlas TreeView with Threads + Audit Log roots and event detail output.

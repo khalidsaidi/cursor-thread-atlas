@@ -1,7 +1,7 @@
 {
   "project": "cursor-thread-atlas",
   "phase": "Phase 2",
-  "status": "dashboard-scaffolded",
-  "notes": "Dashboard scaffolded with Vite, Tailwind, shadcn, and baseline routes; build verified. .cursor ignored.",
+  "status": "hooks-ingestion-mvp",
+  "notes": "Hook runner + core normalization implemented; extension installs hooks, logs audit events, and shows TreeView.",
   "updatedAt": "2026-02-02"
 }
