@@ -2,6 +2,6 @@
   "project": "cursor-thread-atlas",
   "phase": "Phase 5",
   "status": "gp-governance-hardening",
-  "notes": "Extension packaging metadata updated with repository + LICENSE; build info added to diagnostics.",
+  "notes": "Setup state machine + guided onboarding panel + setup verification actions added.",
   "updatedAt": "2026-02-02"
 }

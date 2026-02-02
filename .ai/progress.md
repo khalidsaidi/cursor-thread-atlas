@@ -19,3 +19,4 @@
 - 2026-02-02: Added internal self-check logging, expanded diagnostics redaction, and candidate model controls.
 - 2026-02-02: Added configurable redaction settings for ingestion/diagnostics and isolated self-check events.
 - 2026-02-02: Added extension repository metadata, packaged LICENSE, and build-info diagnostics.
+- 2026-02-02: Added setup state machine, guided onboarding panel, and setup verification actions.
