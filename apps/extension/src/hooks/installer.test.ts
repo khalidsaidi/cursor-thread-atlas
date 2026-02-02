@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { installHooks } from './installer';
+import { installHooks, getDefaultHooksPath } from './installer';
 
 describe('installHooks', () => {
   it('writes runner command and preserves previous hooks in chain', async () => {
@@ -40,5 +40,56 @@ describe('installHooks', () => {
     ) as { chains: Record<string, { item: { command: string } }[]> };
 
     expect(chains.chains.beforeSubmitPrompt[0].item.command).toBe('echo before');
+  });
+});
+
+describe('getDefaultHooksPath', () => {
+  const originalHome = process.env.HOME;
+  const originalAppData = process.env.APPDATA;
+
+  async function withTempHome(
+    fn: (homeDir: string) => Promise<void>,
+  ): Promise<void> {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'thread-atlas-home-'));
+    process.env.HOME = tempDir;
+    process.env.APPDATA = '';
+    try {
+      await fn(tempDir);
+    } finally {
+      process.env.HOME = originalHome;
+      process.env.APPDATA = originalAppData;
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  it('prefers cursor-server User hooks over legacy ~/.cursor', async () => {
+    await withTempHome(async (homeDir) => {
+      const legacyDir = path.join(homeDir, '.cursor');
+      await fs.mkdir(legacyDir, { recursive: true });
+      await fs.writeFile(path.join(legacyDir, 'hooks.json'), '{}', 'utf8');
+
+      const serverUserDir = path.join(homeDir, '.cursor-server', 'data', 'User');
+      await fs.mkdir(serverUserDir, { recursive: true });
+
+      const selected = await getDefaultHooksPath();
+      expect(selected).toBe(path.join(serverUserDir, 'hooks.json'));
+    });
+  });
+
+  it('falls back to cursor user dir when cursor-server is absent', async () => {
+    await withTempHome(async (homeDir) => {
+      const cursorUserDir = path.join(homeDir, '.config', 'Cursor', 'User');
+      await fs.mkdir(cursorUserDir, { recursive: true });
+
+      const selected = await getDefaultHooksPath();
+      expect(selected).toBe(path.join(cursorUserDir, 'hooks.json'));
+    });
+  });
+
+  it('uses legacy ~/.cursor when no cursor dirs exist', async () => {
+    await withTempHome(async (homeDir) => {
+      const selected = await getDefaultHooksPath();
+      expect(selected).toBe(path.join(homeDir, '.cursor', 'hooks.json'));
+    });
   });
 });
