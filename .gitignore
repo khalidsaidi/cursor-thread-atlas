@@ -4,6 +4,7 @@
 **/*serviceAccount*.json
 **/firebase-debug.log
 **/node_modules
+.cursor/
 
 # Optional build outputs
 **/dist
