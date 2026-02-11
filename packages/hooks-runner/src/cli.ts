@@ -158,6 +158,11 @@ function runHookCommand(
       });
     };
 
+    if (isWindowsCmd && !isWin32 && !isWsl) {
+      resolve({ stdout: '', stderr: '', code: 0 });
+      return;
+    }
+
     const child =
       isWindowsCmd && isWsl
         ? runViaCmdExe()
@@ -273,6 +278,52 @@ async function main() {
   const redactionConfig = await readRedactionConfig(dataDir);
   const { normalized } = await processHookPayload(payload, dataDir, redactionConfig);
   const eventName = args.event || normalized.hook_event_name;
+  const isInternal =
+    normalized.internal_event === true || normalized.hook_event_name === 'self_check';
+  const controlEvents = new Set([
+    'beforeSubmitPrompt',
+    'beforeShellExecution',
+    'beforeMCPExecution',
+    'beforeReadFile',
+    'beforeTabFileRead',
+  ]);
+  const defaultControlOutput =
+    eventName === 'beforeSubmitPrompt' ? '{"continue":true}' : '{"permission":"allow"}';
+
+  // Internal events are written to a separate file and should not trigger chaining.
+  if (isInternal) {
+    if (eventName === 'stop') {
+      process.stdout.write('{}');
+    } else if (controlEvents.has(eventName)) {
+      process.stdout.write(defaultControlOutput);
+    }
+    process.exit(0);
+    return;
+  }
+
+  if (
+    normalized.hook_event_name === 'beforeSubmitPrompt' ||
+    normalized.hook_event_name === 'afterAgentResponse'
+  ) {
+    try {
+      const stateDir = path.join(dataDir, 'state');
+      await fs.mkdir(stateDir, { recursive: true });
+      await fs.writeFile(
+        path.join(stateDir, 'last-agent-event.json'),
+        JSON.stringify(
+          {
+            ...normalized,
+            capturedAt: new Date().toISOString(),
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+    } catch {
+      // ignore writes to agent marker
+    }
+  }
 
   const chainsFile = await readChainsFile(dataDir);
   const chainsEnabled = chainsFile ? chainsFile.enabled !== false : false;
@@ -281,6 +332,8 @@ async function main() {
   if (!entries.length) {
     if (eventName === 'stop') {
       process.stdout.write('{}');
+    } else if (controlEvents.has(eventName)) {
+      process.stdout.write(defaultControlOutput);
     }
     process.exit(0);
     return;
@@ -288,7 +341,7 @@ async function main() {
 
   const outputs = await runChainedHooks(dataDir, entries, payloadString);
 
-  if (eventName === 'stop') {
+  if (eventName === 'stop' || controlEvents.has(eventName)) {
     for (let i = outputs.length - 1; i >= 0; i -= 1) {
       const output = outputs[i];
       try {
@@ -300,7 +353,9 @@ async function main() {
         continue;
       }
     }
-    process.stdout.write('{}');
+    process.stdout.write(
+      eventName === 'stop' ? '{}' : defaultControlOutput,
+    );
   }
 
   process.exit(0);

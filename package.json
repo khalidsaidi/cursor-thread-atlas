@@ -12,6 +12,7 @@
     "typecheck": "pnpm -r --if-present typecheck",
     "build": "pnpm -r --if-present build",
     "test": "pnpm -r --if-present test",
+    "verify:thread-atlas": "node scripts/verify-thread-atlas.cjs",
     "package:vsix": "pnpm -C apps/extension run --if-present package:vsix",
     "dev:extension": "pnpm -C apps/extension run --if-present dev",
     "dev:web": "pnpm -C apps/dashboard run --if-present dev",

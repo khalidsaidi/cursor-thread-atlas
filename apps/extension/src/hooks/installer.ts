@@ -2,11 +2,23 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const HOOK_EVENTS = [
+export const REQUIRED_HOOK_EVENTS = [
   'beforeSubmitPrompt',
   'afterAgentResponse',
   'afterFileEdit',
   'stop',
+] as const;
+
+// Additional hook steps supported by Cursor's hooks service (observe-only).
+// These improve capture for Agent + CLI workflows without changing enforcement.
+export const HOOK_EVENTS = [
+  ...REQUIRED_HOOK_EVENTS,
+  'beforeShellExecution',
+  'beforeMCPExecution',
+  'beforeReadFile',
+  'beforeTabFileRead',
+  'afterAgentThought',
+  'afterTabFileEdit',
 ] as const;
 
 export type HookItem = {
@@ -281,6 +293,10 @@ function addChainEntries(
 
 export async function installHooks(options: HookInstallOptions) {
   const hooksPath = options.hooksPath ?? (await getDefaultHooksPath());
+  await pruneHookChains(options.dataDir, [
+    options.runnerCommand,
+    ...(options.ignoreCommands ?? []),
+  ]);
   const { config } = await loadHooksFile(hooksPath);
   const chains = await loadHookChains(options.dataDir);
   chains.enabled = true;
@@ -326,9 +342,17 @@ export async function uninstallHooks(options: HookUninstallOptions) {
     }
 
     const currentItems = normalizeHookItems(config.hooks[eventName]);
-    const remaining = currentItems.filter(
-      (item) => getHookCommand(item) !== options.runnerCommand,
-    );
+    const remaining = currentItems.filter((item) => {
+      const cmd = getHookCommand(item);
+      if (!cmd) {
+        return true;
+      }
+      const lower = cmd.toLowerCase();
+      if (lower.includes('thread-atlas-hook') || lower.includes('threadatlashook')) {
+        return false;
+      }
+      return cmd !== options.runnerCommand;
+    });
     if (remaining.length > 0) {
       config.hooks[eventName] = remaining;
     } else {

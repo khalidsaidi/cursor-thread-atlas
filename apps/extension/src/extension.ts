@@ -1,11 +1,19 @@
-import { promises as fs, watch as fsWatch, type FSWatcher } from 'node:fs';
+import {
+  promises as fs,
+  watch as fsWatch,
+  watchFile as fsWatchFile,
+  unwatchFile as fsUnwatchFile,
+  type FSWatcher,
+} from 'node:fs';
 import * as os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import * as vscode from 'vscode';
+import initSqlJs from 'sql.js';
 import {
   HOOK_EVENTS,
+  REQUIRED_HOOK_EVENTS,
   getDefaultHooksPath,
   installHooks,
   uninstallHooks,
@@ -91,12 +99,41 @@ function buildRunnerCommand(
     return `cmd /c "${nodePath}" "${runnerPath}" --data-dir "${dataDir}"`;
   }
   if (wrapperPath) {
-    return `"${wrapperPath}"`;
+    // Avoid wrapping the whole command in quotes; some hook runners treat the command
+    // as an argv[0] executable path (no shell), and a quoted path can fail to resolve.
+    return wrapperPath;
   }
   return `"${nodePath}" "${runnerPath}" --data-dir "${dataDir}"`;
 }
 
 function buildWslRunnerCommand(
+  linuxNodePath: string,
+  linuxRunnerPath: string,
+  dataDir: string,
+  wrapperPath?: string,
+) {
+  const runner = wrapperPath
+    ? `bash ${wrapperPath}`
+    : `\"${linuxNodePath}\" \"${linuxRunnerPath}\" --data-dir \"${dataDir}\"`;
+  // Use cmd.exe explicitly so this also works when invoked from inside WSL (Windows interop).
+  // Also `cd` to a Windows path to avoid noisy UNC path warnings when invoked from WSL.
+  return `cmd.exe /c "cd /d \"%TEMP%\" & echo ThreadAtlasHook>> \"%TEMP%\\\\thread-atlas-hook.log\" & wsl.exe -e ${runner}"`;
+}
+
+function buildLegacyWslRunnerCommand(
+  linuxNodePath: string,
+  linuxRunnerPath: string,
+  dataDir: string,
+  wrapperPath?: string,
+) {
+  const runner = wrapperPath
+    ? `bash ${wrapperPath}`
+    : `\"${linuxNodePath}\" \"${linuxRunnerPath}\" --data-dir \"${dataDir}\"`;
+  // Older installs used cmd /c without cd /d. Keep as a legacy alias for upgrades.
+  return `cmd.exe /c "echo ThreadAtlasHook>> \"%TEMP%\\\\thread-atlas-hook.log\" & wsl.exe -e ${runner}"`;
+}
+
+function buildLegacyWslRunnerCommandCmd(
   linuxNodePath: string,
   linuxRunnerPath: string,
   dataDir: string,
@@ -167,6 +204,8 @@ async function autoUpgradeHooksIfNeeded(options: {
   wslRunnerCommand: string;
   legacyRunnerCommand: string;
   legacyWslRunnerCommand: string;
+  legacyWslRunnerCommandNoCd: string;
+  legacyWslRunnerCommandCmd: string;
   legacyWrapperCommand?: string;
   setupRecord: SetupRecord;
   hooksServicePaths: string[];
@@ -180,32 +219,49 @@ async function autoUpgradeHooksIfNeeded(options: {
     wslRunnerCommand,
     legacyRunnerCommand,
     legacyWslRunnerCommand,
+    legacyWslRunnerCommandNoCd,
+    legacyWslRunnerCommandCmd,
     legacyWrapperCommand,
     setupRecord,
     hooksServicePaths,
-    isWsl,
-    forceWindowsService,
   } = options;
   const allTargets = Array.from(new Set([...targets, ...hooksServicePaths]));
   const upgraded: string[] = [];
+  const isWindowsTarget = (target: string) => {
+    const lower = target.toLowerCase();
+    return (
+      lower.includes('/mnt/c/users') ||
+      /^[a-z]:\\users\\/.test(lower.replace(/\//g, '\\'))
+    );
+  };
+  const isServiceTarget = (target: string) => hooksServicePaths.includes(target);
   for (const target of allTargets) {
     const { hooksRoot, error } = await readHooksConfig(target);
     if (error === 'invalid_json') {
       continue;
     }
-    const isWindowsTarget = isWsl && target.includes('/AppData/Roaming/Cursor/User/');
-    const useWindowsCommand = Boolean(forceWindowsService) || isWindowsTarget;
-    const expectedCommand = useWindowsCommand ? wslRunnerCommand : runnerCommand;
-    const legacyCommand = useWindowsCommand
-      ? legacyWslRunnerCommand
-      : legacyRunnerCommand;
-    const legacyAliases = [legacyCommand];
-    if (useWindowsCommand && runnerCommand !== expectedCommand) {
-      legacyAliases.push(runnerCommand);
-    }
-    if (legacyWrapperCommand) {
-      legacyAliases.push(legacyWrapperCommand);
-    }
+
+    // In WSL-remote setups, the hooks service can be Windows-hosted even though the extension runs in Linux.
+    // Choose commands per target so Linux hooks aren't overwritten with Windows-only commands.
+    const expectedCommand =
+      (options.forceWindowsService && isServiceTarget(target)) || isWindowsTarget(target)
+        ? wslRunnerCommand
+        : runnerCommand;
+    const legacyAliases = Array.from(
+      new Set(
+        [
+          // When we expect the WSL wrapper, treat the direct runner command as a legacy alias too.
+          expectedCommand === wslRunnerCommand ? runnerCommand : null,
+          legacyRunnerCommand,
+          legacyWslRunnerCommand,
+          legacyWslRunnerCommandNoCd,
+          legacyWslRunnerCommandCmd,
+          wslRunnerCommand,
+          legacyWrapperCommand,
+        ].filter((v): v is string => Boolean(v)),
+      ),
+    );
+
     const hasExpected = HOOK_EVENTS.every((eventName) =>
       extractCommands(hooksRoot[eventName]).includes(expectedCommand),
     );
@@ -216,7 +272,10 @@ async function autoUpgradeHooksIfNeeded(options: {
       const commands = extractCommands(hooksRoot[eventName]);
       return legacyAliases.some((cmd) => commands.includes(cmd));
     });
-    if (!hasLegacy) {
+    const hasThreadAtlas = HOOK_EVENTS.some((eventName) =>
+      extractCommands(hooksRoot[eventName]).some((cmd) => isThreadAtlasCommand(cmd)),
+    );
+    if (!hasLegacy && !hasThreadAtlas) {
       continue;
     }
     try {
@@ -491,6 +550,43 @@ async function readFileTail(filePath: string, maxBytes = 16_384): Promise<string
   }
 }
 
+async function readHookExecActivity(
+  dataDir: string,
+): Promise<{ lastHookExecAt: string | null; lastHookExecAgeSec: number | null }> {
+  const logPath = path.join(dataDir, 'hook-exec.log');
+  let lastHookExecAt: string | null = null;
+  try {
+    const tail = await readFileTail(logPath, 4096);
+    const lastLine = tail.trim().split('\n').filter(Boolean).pop();
+    if (lastLine) {
+      const match = lastLine.match(/^(\d{4}-\d{2}-\d{2}T[^\s]+)\s+hook exec:/);
+      if (match?.[1]) {
+        const parsed = Date.parse(match[1]);
+        if (Number.isFinite(parsed)) {
+          lastHookExecAt = new Date(parsed).toISOString();
+        }
+      }
+    }
+  } catch {
+    lastHookExecAt = null;
+  }
+  if (!lastHookExecAt) {
+    try {
+      const stat = await fs.stat(logPath);
+      if (Number.isFinite(stat.mtimeMs)) {
+        lastHookExecAt = new Date(stat.mtimeMs).toISOString();
+      }
+    } catch {
+      lastHookExecAt = null;
+    }
+  }
+  const lastHookExecMs = lastHookExecAt ? Date.parse(lastHookExecAt) : Number.NaN;
+  const lastHookExecAgeSec = Number.isFinite(lastHookExecMs)
+    ? (Date.now() - lastHookExecMs) / 1000
+    : null;
+  return { lastHookExecAt, lastHookExecAgeSec };
+}
+
 function deriveCursorLogsRootFromHooksPath(hooksPath: string): string | null {
   const normalized = hooksPath.replace(/\\/g, '/');
   const marker = '/Cursor/User/hooks.json';
@@ -628,6 +724,96 @@ function detectHooksGateDisabled(logTail: string): string | null {
   return null;
 }
 
+function parseHooksLogHookStepRequests(logTail: string): {
+  total: number;
+  lastStep: string | null;
+  lastStepAt: string | null;
+  recent5m: number;
+  lastStepAgeSec: number | null;
+} {
+  // Cursor Hooks Service emits lines like:
+  // [2026-02-02T23:37:58.194Z] Hook step requested: beforeSubmitPrompt
+  const now = Date.now();
+  const lines = logTail.split(/\r?\n/);
+  let total = 0;
+  let lastStep: string | null = null;
+  let lastStepAt: string | null = null;
+  let lastStepMs: number | null = null;
+  let recent5m = 0;
+  for (const line of lines) {
+    const match =
+      /^\s*\[([^\]]+)\]\s*Hook step requested:\s*([A-Za-z0-9_]+)\s*$/i.exec(
+        line,
+      );
+    if (!match) {
+      continue;
+    }
+    total += 1;
+    const ts = match[1].trim();
+    const step = match[2].trim();
+    const ms = Date.parse(ts);
+    if (Number.isFinite(ms)) {
+      if (now - ms <= 5 * 60 * 1000) {
+        recent5m += 1;
+      }
+      if (lastStepMs === null || ms >= lastStepMs) {
+        lastStepMs = ms;
+        lastStepAt = ts;
+        lastStep = step;
+      }
+    } else {
+      // If timestamp parsing fails, still track the last seen step.
+      lastStepAt = ts;
+      lastStep = step;
+    }
+  }
+  const lastStepAgeSec =
+    lastStepMs !== null ? Math.max(0, (now - lastStepMs) / 1000) : null;
+  return { total, lastStep, lastStepAt, recent5m, lastStepAgeSec };
+}
+
+function parseHookExecLogStats(logTail: string): {
+  total: number;
+  recent5m: number;
+  lastExecAt: string | null;
+  lastExecAgeSec: number | null;
+} {
+  const now = Date.now();
+  const lines = logTail.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  let total = 0;
+  let recent5m = 0;
+  let lastExecAt: string | null = null;
+  let lastExecMs: number | null = null;
+
+  for (const line of lines) {
+    const match = /^\s*([0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+)\s+hook exec:/i.exec(
+      line,
+    );
+    if (!match) {
+      continue;
+    }
+    total += 1;
+    const ts = match[1].trim();
+    const ms = Date.parse(ts);
+    if (Number.isFinite(ms)) {
+      if (now - ms <= 5 * 60 * 1000) {
+        recent5m += 1;
+      }
+      if (lastExecMs === null || ms >= lastExecMs) {
+        lastExecMs = ms;
+        lastExecAt = ts;
+      }
+    } else {
+      lastExecAt = ts;
+    }
+  }
+
+  const lastExecAgeSec =
+    lastExecMs !== null ? Math.max(0, (now - lastExecMs) / 1000) : null;
+
+  return { total, recent5m, lastExecAt, lastExecAgeSec };
+}
+
 function isWindowsHooksService(hooksLogPath: string | null): boolean {
   if (!hooksLogPath) {
     return false;
@@ -697,9 +883,9 @@ function extractWindowsPath(output: string): string | null {
   return match ? match[0] : null;
 }
 
-async function getWindowsHooksTargetsFromWsl(): Promise<string[]> {
+async function getWindowsAppDataWsl(): Promise<string | null> {
   if (process.platform !== 'linux') {
-    return [];
+    return null;
   }
   const remoteName = vscode.env.remoteName ?? '';
   const isWslEnv =
@@ -707,7 +893,7 @@ async function getWindowsHooksTargetsFromWsl(): Promise<string[]> {
     Boolean(process.env.WSL_DISTRO_NAME) ||
     os.release().toLowerCase().includes('microsoft');
   if (!isWslEnv) {
-    return [];
+    return null;
   }
 
   const candidates = [
@@ -729,14 +915,16 @@ async function getWindowsHooksTargetsFromWsl(): Promise<string[]> {
     try {
       if (cmdPath.endsWith('cmd.exe')) {
         const result = await runCommand(cmdPath, ['/c', 'echo', '%APPDATA%']);
-        appDataWin = extractWindowsPath(`${result.stdout}\n${result.stderr}`) ?? '';
+        appDataWin =
+          extractWindowsPath(`${result.stdout}\n${result.stderr}`) ?? '';
       } else {
         const result = await runCommand(cmdPath, [
           '-NoProfile',
           '-Command',
           '$env:APPDATA',
         ]);
-        appDataWin = extractWindowsPath(`${result.stdout}\n${result.stderr}`) ?? '';
+        appDataWin =
+          extractWindowsPath(`${result.stdout}\n${result.stderr}`) ?? '';
       }
     } catch {
       appDataWin = '';
@@ -747,14 +935,16 @@ async function getWindowsHooksTargetsFromWsl(): Promise<string[]> {
       try {
         if (cmdPath.endsWith('cmd.exe')) {
           const result = await runCommand(cmdPath, ['/c', 'echo', '%USERPROFILE%']);
-          userProfileWin = extractWindowsPath(`${result.stdout}\n${result.stderr}`) ?? '';
+          userProfileWin =
+            extractWindowsPath(`${result.stdout}\n${result.stderr}`) ?? '';
         } else {
           const result = await runCommand(cmdPath, [
             '-NoProfile',
             '-Command',
             '$env:USERPROFILE',
           ]);
-          userProfileWin = extractWindowsPath(`${result.stdout}\n${result.stderr}`) ?? '';
+          userProfileWin =
+            extractWindowsPath(`${result.stdout}\n${result.stderr}`) ?? '';
         }
       } catch {
         userProfileWin = '';
@@ -765,8 +955,41 @@ async function getWindowsHooksTargetsFromWsl(): Promise<string[]> {
     }
   }
 
+  return appDataWin ? winToWslPath(appDataWin) : null;
+}
+
+async function getWindowsLocalAppDataWsl(): Promise<string | null> {
+  if (process.platform !== 'linux') {
+    return null;
+  }
+  const roaming = await getWindowsAppDataWsl();
+  if (!roaming) {
+    return null;
+  }
+  if (roaming.includes('/AppData/Roaming')) {
+    return roaming.replace('/AppData/Roaming', '/AppData/Local');
+  }
+  if (roaming.includes('/AppData/Local')) {
+    return roaming;
+  }
+  return null;
+}
+
+async function getWindowsHooksTargetsFromWsl(): Promise<string[]> {
+  if (process.platform !== 'linux') {
+    return [];
+  }
+  const remoteName = vscode.env.remoteName ?? '';
+  const isWslEnv =
+    remoteName.startsWith('wsl') ||
+    Boolean(process.env.WSL_DISTRO_NAME) ||
+    os.release().toLowerCase().includes('microsoft');
+  if (!isWslEnv) {
+    return [];
+  }
+
   const targets: string[] = [];
-  const appDataWsl = winToWslPath(appDataWin);
+  const appDataWsl = await getWindowsAppDataWsl();
   if (appDataWsl) {
     targets.push(path.join(appDataWsl, 'Cursor', 'User', 'hooks.json'));
   }
@@ -845,6 +1068,2551 @@ async function runHookRunner(
   });
 }
 
+async function runPromptCaptureProbe(
+  dataDir: string,
+  label: 'beforeSubmitPrompt' | 'afterAgentResponse',
+  timeoutMs = 10000,
+): Promise<{ fired: boolean; logPath: string; seenEvent?: string }> {
+  const probeLogPath = path.join(dataDir, 'state', 'probe.log');
+  await fs.mkdir(path.dirname(probeLogPath), { recursive: true });
+  await fs.writeFile(
+    probeLogPath,
+    `Probe start: ${new Date().toISOString()} (${label})\n`,
+    'utf8',
+  );
+
+  const initial = await readLastEventRecord(dataDir);
+  let lastTs = initial?.ts ?? '';
+  let seenEvent: string | undefined;
+  const start = Date.now();
+  const maxTime = start + timeoutMs;
+  let fired = false;
+
+  while (Date.now() < maxTime) {
+    const next = await readLastEventRecord(dataDir);
+    if (next?.ts && next.ts !== lastTs) {
+      lastTs = next.ts;
+      seenEvent = next.hook_event_name ?? 'unknown';
+      if (next.hook_event_name === label) {
+        fired = true;
+        break;
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+
+  await fs.appendFile(
+    probeLogPath,
+    `Probe ${label}: ${fired ? 'fired' : 'no fire'} (${Math.round(
+      (Date.now() - start) / 1000,
+    )}s)${seenEvent ? `, last seen: ${seenEvent}` : ''}\n`,
+    'utf8',
+  );
+
+  return { fired, logPath: probeLogPath, seenEvent };
+}
+
+type AiServicePrompt = {
+  text?: string;
+  commandType?: number;
+};
+
+type AiServiceGeneration = {
+  unixMs?: number;
+  generationUUID?: string;
+  type?: string;
+  textDescription?: string;
+};
+
+type AiServiceData = {
+  prompts: AiServicePrompt[];
+  generations: AiServiceGeneration[];
+};
+
+type AiServiceState = {
+  promptCount: number;
+  generationCount: number;
+  workspaceId?: string;
+  lastCaptureAt?: string;
+  preferredWorkspaceId?: string;
+  preferredSource?: string;
+};
+
+let sqlJsPromise: Promise<any> | null = null;
+let aiServiceStorageCache:
+  | { dbPath: string; workspaceId: string; source: string }
+  | null = null;
+let aiServiceStorageCheckedAt = 0;
+
+async function getSqlJs(extensionPath: string) {
+  if (!sqlJsPromise) {
+    sqlJsPromise = initSqlJs({
+      locateFile: (file: string) => path.join(extensionPath, 'dist', file),
+    });
+  }
+  return sqlJsPromise;
+}
+
+async function readAiServiceData(
+  dbPath: string,
+  extensionPath: string,
+): Promise<AiServiceData> {
+  try {
+    const raw = await fs.readFile(dbPath);
+    const SQL = await getSqlJs(extensionPath);
+    const db = new SQL.Database(new Uint8Array(raw));
+    const result = db.exec(
+      "select key, value from ItemTable where key in ('aiService.prompts','aiService.generations')",
+    );
+    db.close();
+    const data: AiServiceData = { prompts: [], generations: [] };
+    for (const table of result) {
+      const keyIdx = table.columns.indexOf('key');
+      const valueIdx = table.columns.indexOf('value');
+      if (keyIdx < 0 || valueIdx < 0) {
+        continue;
+      }
+      for (const row of table.values) {
+        const key = row[keyIdx] as string;
+        const value = row[valueIdx] as string;
+        if (!value) {
+          continue;
+        }
+        try {
+          const parsed = JSON.parse(value) as unknown;
+          if (key === 'aiService.prompts' && Array.isArray(parsed)) {
+            data.prompts = parsed as AiServicePrompt[];
+          }
+          if (key === 'aiService.generations' && Array.isArray(parsed)) {
+            data.generations = parsed as AiServiceGeneration[];
+          }
+        } catch {
+          continue;
+        }
+      }
+    }
+    return data;
+  } catch {
+    return { prompts: [], generations: [] };
+  }
+}
+
+async function readAiServiceSizes(
+  dbPath: string,
+  extensionPath: string,
+): Promise<{ promptsSize: number | null; generationsSize: number | null }> {
+  try {
+    const raw = await fs.readFile(dbPath);
+    const SQL = await getSqlJs(extensionPath);
+    const db = new SQL.Database(new Uint8Array(raw));
+    const result = db.exec(
+      "select key, length(value) as len from ItemTable where key in ('aiService.prompts','aiService.generations')",
+    );
+    db.close();
+    let promptsSize: number | null = null;
+    let generationsSize: number | null = null;
+    for (const table of result) {
+      const keyIdx = table.columns.indexOf('key');
+      const lenIdx = table.columns.indexOf('len');
+      if (keyIdx < 0 || lenIdx < 0) {
+        continue;
+      }
+      for (const row of table.values) {
+        const key = row[keyIdx] as string;
+        const len = row[lenIdx] as number;
+        if (key === 'aiService.prompts') {
+          promptsSize = len;
+        } else if (key === 'aiService.generations') {
+          generationsSize = len;
+        }
+      }
+    }
+    return { promptsSize, generationsSize };
+  } catch {
+    return { promptsSize: null, generationsSize: null };
+  }
+}
+
+async function readKeyLengths(
+  dbPath: string,
+  extensionPath: string,
+  patterns: RegExp[] | null,
+): Promise<Map<string, number>> {
+  const results = new Map<string, number>();
+  try {
+    const raw = await fs.readFile(dbPath);
+    const SQL = await getSqlJs(extensionPath);
+    const db = new SQL.Database(new Uint8Array(raw));
+    const query = db.exec(
+      'select key, length(value) as len from ItemTable',
+    );
+    db.close();
+    for (const table of query) {
+      const keyIdx = table.columns.indexOf('key');
+      const lenIdx = table.columns.indexOf('len');
+      if (keyIdx < 0 || lenIdx < 0) {
+        continue;
+      }
+      for (const row of table.values) {
+        const key = row[keyIdx] as string;
+        const len = row[lenIdx] as number;
+        if (!key) {
+          continue;
+        }
+        if (!patterns || patterns.some((pattern) => pattern.test(key))) {
+          results.set(key, len);
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return results;
+}
+
+async function readKeysLike(
+  dbPath: string,
+  extensionPath: string,
+  patterns: string[],
+): Promise<Array<{ key: string; len: number }>> {
+  const hits: Array<{ key: string; len: number }> = [];
+  if (patterns.length === 0) {
+    return hits;
+  }
+  try {
+    const raw = await fs.readFile(dbPath);
+    const SQL = await getSqlJs(extensionPath);
+    const db = new SQL.Database(new Uint8Array(raw));
+    const where = patterns.map(() => 'key LIKE ?').join(' OR ');
+    const stmt = db.prepare(
+      `select key, length(value) as len from ItemTable where ${where}`,
+    );
+    stmt.bind(patterns);
+    while (stmt.step()) {
+      const row = stmt.getAsObject() as { key?: string; len?: number };
+      if (row.key && typeof row.len === 'number') {
+        hits.push({ key: row.key, len: row.len });
+      }
+    }
+    stmt.free();
+    db.close();
+  } catch {
+    // ignore
+  }
+  return hits;
+}
+
+async function readAiServiceState(dataDir: string): Promise<AiServiceState | null> {
+  const statePath = path.join(dataDir, 'state', 'ai-service.json');
+  try {
+    const raw = await fs.readFile(statePath, 'utf8');
+    const parsed = JSON.parse(raw) as AiServiceState;
+    if (!parsed || typeof parsed.promptCount !== 'number') {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function writeAiServiceState(
+  dataDir: string,
+  state: AiServiceState,
+): Promise<void> {
+  const statePath = path.join(dataDir, 'state', 'ai-service.json');
+  await fs.mkdir(path.dirname(statePath), { recursive: true });
+  await fs.writeFile(statePath, JSON.stringify(state, null, 2), 'utf8');
+}
+
+function normalizeWorkspaceRef(value: string): string {
+  try {
+    const uri = vscode.Uri.parse(value);
+    if (uri.scheme === 'file' || uri.scheme === 'vscode-remote') {
+      return uri.path.replace(/\\/g, '/').toLowerCase();
+    }
+  } catch {
+    // fall through to raw normalization
+  }
+  return value.replace(/\\/g, '/').toLowerCase();
+}
+
+async function findBackgroundComposerDb(): Promise<{
+  dbPath: string;
+  workspaceId: string;
+  source: string;
+} | null> {
+  const roots = await getWorkspaceStorageRoots();
+  let latest: { dbPath: string; workspaceId: string; mtime: number } | null = null;
+  for (const root of roots) {
+    let entries: Array<string | { name: string }> = [];
+    try {
+      entries = await fs.readdir(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries as Array<{ name: string; isDirectory?: () => boolean }>) {
+      if (entry.isDirectory && !entry.isDirectory()) {
+        continue;
+      }
+      const dirName = entry.name ?? entry;
+      const workspaceJson = path.join(root, dirName, 'workspace.json');
+      try {
+        const raw = await fs.readFile(workspaceJson, 'utf8');
+        const parsed = JSON.parse(raw) as { folder?: string };
+        const ref = parsed.folder ?? '';
+        if (!ref.startsWith('vscode-remote://background-composer')) {
+          continue;
+        }
+        const dbPath = path.join(root, dirName, 'state.vscdb');
+        const stat = await fs.stat(dbPath);
+        if (!latest || stat.mtimeMs > latest.mtime) {
+          latest = { dbPath, workspaceId: dirName, mtime: stat.mtimeMs };
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  if (latest) {
+    return {
+      dbPath: latest.dbPath,
+      workspaceId: latest.workspaceId,
+      source: 'background-composer',
+    };
+  }
+  return null;
+}
+
+async function getWorkspaceStorageRoots(): Promise<string[]> {
+  const roots = new Set<string>();
+  const home = os.homedir();
+  roots.add(path.join(home, '.cursor-server', 'data', 'User', 'workspaceStorage'));
+  roots.add(path.join(home, '.config', 'Cursor', 'User', 'workspaceStorage'));
+  roots.add(path.join(home, '.cursor', 'workspaceStorage'));
+
+  if (process.platform === 'win32') {
+    const wslInfo = getWslInfoFromWorkspace();
+    if (wslInfo) {
+      const wslParts = wslInfo.homePath.replace(/^\/+/, '').split('/');
+      const uncRoot = path.win32.join(
+        '\\\\wsl$\\',
+        wslInfo.distro,
+        ...wslParts,
+        '.cursor-server',
+        'data',
+        'User',
+        'workspaceStorage',
+      );
+      roots.add(uncRoot);
+      const uncLocalhostRoot = path.win32.join(
+        '\\\\wsl.localhost\\',
+        wslInfo.distro,
+        ...wslParts,
+        '.cursor-server',
+        'data',
+        'User',
+        'workspaceStorage',
+      );
+      roots.add(uncLocalhostRoot);
+    }
+  }
+
+  const appDataWsl = await getWindowsAppDataWsl();
+  if (appDataWsl) {
+    roots.add(path.join(appDataWsl, 'Cursor', 'User', 'workspaceStorage'));
+  }
+
+  if (process.platform === 'linux') {
+    try {
+      const usersDir = '/mnt/c/Users';
+      const entries = await fs.readdir(usersDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) {
+          continue;
+        }
+        const candidate = path.join(
+          usersDir,
+          entry.name,
+          'AppData',
+          'Roaming',
+          'Cursor',
+          'User',
+          'workspaceStorage',
+        );
+        try {
+          const stat = await fs.stat(candidate);
+          if (stat.isDirectory()) {
+            roots.add(candidate);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const existing: string[] = [];
+  for (const root of roots) {
+    try {
+      const stat = await fs.stat(root);
+      if (stat.isDirectory()) {
+        existing.push(root);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return existing;
+}
+
+async function getWorkspaceStorageRootsQuick(): Promise<string[]> {
+  const roots = new Set<string>();
+  const home = os.homedir();
+  roots.add(path.join(home, '.cursor-server', 'data', 'User', 'workspaceStorage'));
+  roots.add(path.join(home, '.config', 'Cursor', 'User', 'workspaceStorage'));
+  roots.add(path.join(home, '.cursor', 'workspaceStorage'));
+
+  const existing: string[] = [];
+  for (const root of roots) {
+    try {
+      const stat = await fs.stat(root);
+      if (stat.isDirectory()) {
+        existing.push(root);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return existing;
+}
+
+async function getGlobalStorageRoots(): Promise<string[]> {
+  const roots = new Set<string>();
+  const home = os.homedir();
+  roots.add(path.join(home, '.cursor-server', 'data', 'User', 'globalStorage'));
+  roots.add(path.join(home, '.config', 'Cursor', 'User', 'globalStorage'));
+  roots.add(path.join(home, '.cursor', 'globalStorage'));
+
+  if (process.platform === 'win32') {
+    const wslInfo = getWslInfoFromWorkspace();
+    if (wslInfo) {
+      const wslParts = wslInfo.homePath.replace(/^\/+/, '').split('/');
+      const uncRoot = path.win32.join(
+        '\\\\wsl$\\',
+        wslInfo.distro,
+        ...wslParts,
+        '.cursor-server',
+        'data',
+        'User',
+        'globalStorage',
+      );
+      roots.add(uncRoot);
+      const uncLocalhostRoot = path.win32.join(
+        '\\\\wsl.localhost\\',
+        wslInfo.distro,
+        ...wslParts,
+        '.cursor-server',
+        'data',
+        'User',
+        'globalStorage',
+      );
+      roots.add(uncLocalhostRoot);
+    }
+  }
+
+  const appDataWsl = await getWindowsAppDataWsl();
+  if (appDataWsl) {
+    roots.add(path.join(appDataWsl, 'Cursor', 'User', 'globalStorage'));
+  }
+
+  if (process.platform === 'linux') {
+    try {
+      const usersDir = '/mnt/c/Users';
+      const entries = await fs.readdir(usersDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) {
+          continue;
+        }
+        const candidate = path.join(
+          usersDir,
+          entry.name,
+          'AppData',
+          'Roaming',
+          'Cursor',
+          'User',
+          'globalStorage',
+        );
+        try {
+          const stat = await fs.stat(candidate);
+          if (stat.isDirectory()) {
+            roots.add(candidate);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const existing: string[] = [];
+  for (const root of roots) {
+    try {
+      const stat = await fs.stat(root);
+      if (stat.isDirectory()) {
+        existing.push(root);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return existing;
+}
+
+function getWslInfoFromWorkspace():
+  | { distro: string; homePath: string }
+  | null {
+  const workspaceUri = vscode.workspace.workspaceFolders?.[0]?.uri;
+  if (!workspaceUri) {
+    return null;
+  }
+  const raw = decodeURIComponent(workspaceUri.toString(true));
+  const match = raw.match(/^vscode-remote:\/\/wsl\+([^/]+)(\/.*)$/);
+  if (!match) {
+    return null;
+  }
+  const distro = match[1];
+  const remotePath = match[2];
+  const homeMatch = remotePath.match(/^\/home\/[^/]+/);
+  if (!homeMatch) {
+    return { distro, homePath: '/home' };
+  }
+  return { distro, homePath: homeMatch[0] };
+}
+
+type WorkspaceStorageEntry = {
+  dbPath: string;
+  workspaceId: string;
+  ref?: string | null;
+  source: string;
+  mtimeMs?: number;
+};
+
+async function listWorkspaceStorageEntries(
+  rootsOverride?: string[],
+): Promise<WorkspaceStorageEntry[]> {
+  const roots = rootsOverride ?? (await getWorkspaceStorageRoots());
+  const entries: WorkspaceStorageEntry[] = [];
+  for (const root of roots) {
+    let dirs: Array<string | { name: string }> = [];
+    try {
+      dirs = await fs.readdir(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const dir of dirs as Array<{ name: string; isDirectory?: () => boolean }>) {
+      if (dir.isDirectory && !dir.isDirectory()) {
+        continue;
+      }
+      const workspaceId = dir.name ?? dir;
+      const dbPath = path.join(root, workspaceId, 'state.vscdb');
+      try {
+        const stat = await fs.stat(dbPath);
+        let ref: string | null = null;
+        const workspaceJson = path.join(root, workspaceId, 'workspace.json');
+        try {
+          const raw = await fs.readFile(workspaceJson, 'utf8');
+          const parsed = JSON.parse(raw) as { folder?: string; workspace?: string };
+          ref = parsed.folder ?? parsed.workspace ?? null;
+        } catch {
+          ref = null;
+        }
+        const source =
+          ref && ref.startsWith('vscode-remote://background-composer')
+            ? 'background-composer'
+            : 'workspace';
+        entries.push({
+          dbPath,
+          workspaceId,
+          ref,
+          source,
+          mtimeMs: stat.mtimeMs,
+        });
+      } catch {
+        // ignore missing db
+      }
+    }
+  }
+  return entries;
+}
+
+async function findWorkspaceStorageDbById(
+  workspaceId: string,
+): Promise<{ dbPath: string; workspaceId: string; source: string } | null> {
+  const roots = await getWorkspaceStorageRoots();
+  for (const root of roots) {
+    const dbPath = path.join(root, workspaceId, 'state.vscdb');
+    try {
+      await fs.stat(dbPath);
+      return { dbPath, workspaceId, source: 'preferred' };
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+async function resolveWorkspaceStorageDb(
+  rootsOverride?: string[],
+): Promise<{
+  dbPath: string;
+  workspaceId: string;
+  source: string;
+} | null> {
+  const workspaceUri = vscode.workspace.workspaceFolders?.[0]?.uri;
+  const target = workspaceUri ? normalizeWorkspaceRef(workspaceUri.toString(true)) : '';
+  const roots = rootsOverride ?? (await getWorkspaceStorageRoots());
+
+  for (const root of roots) {
+    let entries: Array<string | { name: string }> = [];
+    try {
+      entries = await fs.readdir(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries as Array<{ name: string; isDirectory?: () => boolean }>) {
+      if (entry.isDirectory && !entry.isDirectory()) {
+        continue;
+      }
+      const dirName = entry.name ?? entry;
+      const workspaceJson = path.join(root, dirName, 'workspace.json');
+      try {
+        const raw = await fs.readFile(workspaceJson, 'utf8');
+        const parsed = JSON.parse(raw) as { folder?: string; workspace?: string };
+        const ref = parsed.folder ?? parsed.workspace;
+        if (!ref) {
+          continue;
+        }
+        if (target && normalizeWorkspaceRef(ref) === target) {
+          const dbPath = path.join(root, dirName, 'state.vscdb');
+          return { dbPath, workspaceId: dirName, source: 'workspace' };
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return await findBackgroundComposerDb();
+}
+
+async function getAiServiceStorage(
+  extensionPath: string,
+  dataDir?: string,
+  force = false,
+): Promise<{ dbPath: string; workspaceId: string; source: string } | null> {
+  const now = Date.now();
+  if (!force && aiServiceStorageCache && now - aiServiceStorageCheckedAt < 30000) {
+    return aiServiceStorageCache;
+  }
+  aiServiceStorageCheckedAt = now;
+  const persisted = dataDir ? await readAiServiceState(dataDir) : null;
+  if (persisted?.preferredWorkspaceId) {
+    const preferred = await findWorkspaceStorageDbById(
+      persisted.preferredWorkspaceId,
+    );
+    if (preferred) {
+      aiServiceStorageCache = {
+        ...preferred,
+        source: persisted.preferredSource ?? preferred.source,
+      };
+      return aiServiceStorageCache;
+    }
+  }
+  const primary = await resolveWorkspaceStorageDb();
+  if (!primary) {
+    aiServiceStorageCache = null;
+    return null;
+  }
+  if (primary.source === 'workspace') {
+    const primaryData = await readAiServiceData(primary.dbPath, extensionPath);
+    if (primaryData.prompts.length > 0 || primaryData.generations.length > 0) {
+      aiServiceStorageCache = primary;
+      return primary;
+    }
+    const background = await findBackgroundComposerDb();
+    if (background) {
+      const backgroundData = await readAiServiceData(background.dbPath, extensionPath);
+      if (backgroundData.prompts.length > 0 || backgroundData.generations.length > 0) {
+        aiServiceStorageCache = background;
+        return background;
+      }
+    }
+  }
+  aiServiceStorageCache = primary;
+  return aiServiceStorageCache;
+}
+
+function buildTextPreview(
+  text: string,
+  settings: RedactionSettings,
+): { text: string; length: number; truncated: boolean } {
+  const redacted = redactString(text, [], settings);
+  return {
+    text: redacted,
+    length: redacted.length,
+    truncated: redacted.length !== text.length,
+  };
+}
+
+const PASSIVE_CONVERSATION_BUCKET_MS = 10 * 60 * 1000;
+const PASSIVE_READ_THROTTLE_MS = 15 * 1000;
+
+function toEventPath(filePath: string): string {
+  return filePath.replace(/\\/g, '/');
+}
+
+function buildAmbientConversationId(
+  workspaceRoot: string | undefined,
+  timestampMs: number,
+): string {
+  const rootToken = workspaceRoot
+    ? workspaceRoot
+        .replace(/[:.]/g, '')
+        .replace(/[^a-zA-Z0-9_-]/g, '-')
+        .slice(-24) || 'workspace'
+    : 'global';
+  const bucket = Math.floor(timestampMs / PASSIVE_CONVERSATION_BUCKET_MS);
+  return `ambient-${rootToken}-${bucket}`;
+}
+
+function shouldTrackDocument(doc: vscode.TextDocument): boolean {
+  if (doc.isUntitled || doc.uri.scheme !== 'file' || !doc.uri.fsPath) {
+    return false;
+  }
+  const normalized = doc.uri.fsPath.replace(/\\/g, '/').toLowerCase();
+  if (normalized.includes('/.git/')) {
+    return false;
+  }
+  return true;
+}
+
+function toWorkspaceRelativePath(
+  workspaceRoot: string | undefined,
+  absolutePath: string,
+): string {
+  if (!workspaceRoot) {
+    return toEventPath(absolutePath);
+  }
+  const relative = path.relative(workspaceRoot, absolutePath);
+  if (!relative || relative.startsWith('..')) {
+    return toEventPath(absolutePath);
+  }
+  return toEventPath(relative);
+}
+
+async function appendSyntheticEvent(
+  dataDir: string,
+  event: NormalizedHookEvent,
+): Promise<void> {
+  const conversationId = event.conversation_id || 'aiService';
+  const threadDir = path.join(dataDir, 'threads', conversationId);
+  await fs.mkdir(threadDir, { recursive: true });
+  const eventsPath = path.join(threadDir, 'events.jsonl');
+  await fs.appendFile(eventsPath, `${JSON.stringify(event)}\n`, 'utf8');
+  const lastEventPath = path.join(dataDir, 'state', 'last-event.json');
+  await fs.mkdir(path.dirname(lastEventPath), { recursive: true });
+  await fs.writeFile(
+    lastEventPath,
+    JSON.stringify(
+      {
+        ts: event.ts,
+        hook_event_name: event.hook_event_name,
+        conversation_id: event.conversation_id,
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+  if (event.hook_event_name === 'afterAgentResponse') {
+    const lastAgentPath = path.join(dataDir, 'state', 'last-agent-event.json');
+    await fs.mkdir(path.dirname(lastAgentPath), { recursive: true });
+    await fs.writeFile(
+      lastAgentPath,
+      JSON.stringify(
+        {
+          ts: event.ts,
+          hook_event_name: event.hook_event_name,
+          conversation_id: event.conversation_id,
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+  }
+}
+
+function startPassiveSignalCapture(
+  context: vscode.ExtensionContext,
+  dataDir: string,
+  onEvent: () => void,
+): vscode.Disposable {
+  const redactionSettings = getRedactionSettings();
+  const pendingDocDeltas = new Map<
+    string,
+    { editsCount: number; charsAdded: number; charsRemoved: number }
+  >();
+  const recentReads = new Map<string, number>();
+  const terminalConversations = new WeakMap<vscode.Terminal, string>();
+  const disposables: vscode.Disposable[] = [];
+
+  const appendEvent = async (event: NormalizedHookEvent) => {
+    try {
+      await appendSyntheticEvent(dataDir, event);
+      onEvent();
+    } catch {
+      // ignore passive capture failures
+    }
+  };
+
+  const appendDocumentEvent = async (
+    doc: vscode.TextDocument,
+    eventBuilder: (
+      workspaceRoot: string | undefined,
+      relativePath: string,
+      timestamp: Date,
+    ) => NormalizedHookEvent,
+  ) => {
+    const timestamp = new Date();
+    const workspaceRoot = vscode.workspace.getWorkspaceFolder(doc.uri)?.uri.fsPath;
+    const relativePath = toWorkspaceRelativePath(workspaceRoot, doc.uri.fsPath);
+    const base = eventBuilder(workspaceRoot, relativePath, timestamp);
+    const conversationId = buildAmbientConversationId(
+      workspaceRoot,
+      timestamp.getTime(),
+    );
+    await appendEvent({
+      ...base,
+      conversation_id: conversationId,
+      ts: timestamp.toISOString(),
+      workspace_roots: workspaceRoot ? [workspaceRoot] : [],
+    });
+  };
+
+  disposables.push(
+    vscode.workspace.onDidChangeTextDocument((event) => {
+      const doc = event.document;
+      if (!shouldTrackDocument(doc) || event.contentChanges.length === 0) {
+        return;
+      }
+      const key = doc.uri.toString(true);
+      const current = pendingDocDeltas.get(key) ?? {
+        editsCount: 0,
+        charsAdded: 0,
+        charsRemoved: 0,
+      };
+      for (const change of event.contentChanges) {
+        current.editsCount += 1;
+        current.charsAdded += change.text.length;
+        current.charsRemoved += Math.max(change.rangeLength, 0);
+      }
+      pendingDocDeltas.set(key, current);
+    }),
+  );
+
+  disposables.push(
+    vscode.workspace.onDidSaveTextDocument((doc) => {
+      if (!shouldTrackDocument(doc)) {
+        return;
+      }
+      void appendDocumentEvent(doc, (workspaceRoot, relativePath) => {
+        const key = doc.uri.toString(true);
+        const delta = pendingDocDeltas.get(key);
+        pendingDocDeltas.delete(key);
+        const editsCount = delta?.editsCount ?? 1;
+        const charsAdded = delta?.charsAdded ?? 0;
+        const charsRemoved = delta?.charsRemoved ?? 0;
+        const inferred = `Edited ${relativePath}`;
+        return {
+          hook_event_name: 'afterFileEdit',
+          file_edit: {
+            file_path: toEventPath(doc.uri.fsPath),
+            edits_count: editsCount,
+            chars_added: charsAdded,
+            chars_removed: charsRemoved,
+          },
+          prompt: buildTextPreview(inferred, redactionSettings),
+          conversation_id: '',
+        };
+      });
+    }),
+  );
+
+  disposables.push(
+    vscode.workspace.onDidOpenTextDocument((doc) => {
+      if (!shouldTrackDocument(doc)) {
+        return;
+      }
+      const now = Date.now();
+      const key = doc.uri.toString(true);
+      const previous = recentReads.get(key) ?? 0;
+      if (now - previous < PASSIVE_READ_THROTTLE_MS) {
+        return;
+      }
+      recentReads.set(key, now);
+      void appendDocumentEvent(doc, (_workspaceRoot, relativePath) => {
+        const inferred = `Opened ${relativePath}`;
+        return {
+          hook_event_name: 'beforeReadFile',
+          file_read: { file_path: toEventPath(doc.uri.fsPath) },
+          prompt: buildTextPreview(inferred, redactionSettings),
+          conversation_id: '',
+        };
+      });
+    }),
+  );
+
+  disposables.push(
+    vscode.window.onDidStartTerminalShellExecution((shellEvent: unknown) => {
+      const eventRecord = shellEvent as {
+        execution?: {
+          commandLine?: { value?: string } | string;
+          terminal?: vscode.Terminal;
+        };
+      };
+      const commandLine = eventRecord.execution?.commandLine;
+      const command =
+        typeof commandLine === 'string'
+          ? commandLine
+          : typeof commandLine?.value === 'string'
+            ? commandLine.value
+            : '';
+      if (!command.trim()) {
+        return;
+      }
+      const timestamp = new Date();
+      const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      const conversationId = buildAmbientConversationId(
+        workspaceRoot,
+        timestamp.getTime(),
+      );
+      const terminal = eventRecord.execution?.terminal;
+      if (terminal) {
+        terminalConversations.set(terminal, conversationId);
+      }
+      void appendEvent({
+        hook_event_name: 'beforeShellExecution',
+        conversation_id: conversationId,
+        ts: timestamp.toISOString(),
+        workspace_roots: workspaceRoot ? [workspaceRoot] : [],
+        command: buildTextPreview(command, redactionSettings),
+        prompt: buildTextPreview(`Shell: ${command}`, redactionSettings),
+      });
+    }),
+  );
+
+  disposables.push(
+    vscode.window.onDidEndTerminalShellExecution((shellEvent: unknown) => {
+      const eventRecord = shellEvent as {
+        execution?: { terminal?: vscode.Terminal };
+        exitCode?: number;
+      };
+      const terminal = eventRecord.execution?.terminal;
+      const conversationId = terminal
+        ? terminalConversations.get(terminal)
+        : undefined;
+      if (!conversationId) {
+        return;
+      }
+      const timestamp = new Date();
+      const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      const status =
+        typeof eventRecord.exitCode === 'number' && eventRecord.exitCode !== 0
+          ? `shell_exit_${eventRecord.exitCode}`
+          : 'shell_exit_ok';
+      void appendEvent({
+        hook_event_name: 'stop',
+        conversation_id: conversationId,
+        ts: timestamp.toISOString(),
+        workspace_roots: workspaceRoot ? [workspaceRoot] : [],
+        status,
+        loop_count: 1,
+      });
+    }),
+  );
+
+  return new vscode.Disposable(() => {
+    for (const disposable of disposables) {
+      disposable.dispose();
+    }
+    pendingDocDeltas.clear();
+    recentReads.clear();
+  });
+}
+
+function startHooksWatchdog(
+  context: vscode.ExtensionContext,
+  options: {
+    dataDir: string;
+    getHooksTargets: () => Promise<{ primary: string; targets: string[] }>;
+    getExtraTargets: () => string[];
+    getServiceTargets: () => string[];
+    getExpectedCommand: () => string;
+    legacyCommands: string[];
+    refreshHooksServiceInfo: () => Promise<void>;
+    outputChannel: vscode.OutputChannel;
+    onRepaired: () => Promise<void>;
+  },
+): vscode.Disposable {
+  let active = false;
+
+  const tick = async () => {
+    if (active) {
+      return;
+    }
+    active = true;
+    try {
+      await options.refreshHooksServiceInfo();
+      const setup = await readSetupRecord(options.dataDir);
+      if (!setup.lastInstallAt || setup.restartRequired) {
+        return;
+      }
+
+      const hooksTargets = await options.getHooksTargets();
+      const workspaceTargets = getWorkspaceHooksPaths();
+      const candidates = Array.from(
+        new Set([
+          ...(setup.hookPaths ?? []),
+          hooksTargets.primary,
+          ...workspaceTargets,
+          ...options.getServiceTargets(),
+          ...options.getExtraTargets(),
+        ]),
+      );
+      if (candidates.length === 0) {
+        return;
+      }
+
+      const expectedCommand = options.getExpectedCommand();
+      let repaired = 0;
+      for (const target of candidates) {
+        const config = await readHooksConfig(target);
+        if (!config.raw || config.error === 'invalid_json') {
+          continue;
+        }
+        const installed = await areHooksInstalled(target, expectedCommand);
+        if (installed) {
+          continue;
+        }
+        await installHooks({
+          hooksPath: target,
+          dataDir: options.dataDir,
+          runnerCommand: expectedCommand,
+          ignoreCommands: options.legacyCommands,
+        });
+        repaired += 1;
+      }
+
+      if (repaired > 0) {
+        setup.lastInstallAt = new Date().toISOString();
+        setup.lastError = undefined;
+        setup.hookPaths = candidates;
+        await writeSetupRecord(options.dataDir, setup);
+        options.outputChannel.appendLine(
+          `Hooks watchdog repaired ${repaired} hook target(s).`,
+        );
+        await options.onRepaired();
+      }
+    } catch {
+      // keep watchdog best-effort
+    } finally {
+      active = false;
+    }
+  };
+
+  const interval = setInterval(() => {
+    void tick();
+  }, 30000);
+  void tick();
+
+  return new vscode.Disposable(() => {
+    clearInterval(interval);
+  });
+}
+
+async function runAiServiceProbe(
+  context: vscode.ExtensionContext,
+  dataDir: string,
+  timeoutMs = 45000,
+  options?: { quick?: boolean },
+): Promise<{ fired: boolean; logPath: string }> {
+  const probeLogPath = path.join(dataDir, 'state', 'probe.log');
+  await fs.mkdir(path.dirname(probeLogPath), { recursive: true });
+  await fs.writeFile(
+    probeLogPath,
+    `Probe start: ${new Date().toISOString()} (aiService)\n`,
+    'utf8',
+  );
+
+  const roots = await getWorkspaceStorageRoots();
+  const scanRoots = options?.quick
+    ? roots.filter((root) => !root.startsWith('/mnt/'))
+    : roots;
+  await fs.appendFile(
+    probeLogPath,
+    `Probe aiService: workspaceStorageRoots=${scanRoots.length}\n`,
+    'utf8',
+  );
+  if (options?.quick && scanRoots.length !== roots.length) {
+    await fs.appendFile(
+      probeLogPath,
+      `Probe aiService: quick mode filtered roots=${roots.length - scanRoots.length}\n`,
+      'utf8',
+    );
+  }
+  for (const root of scanRoots) {
+    await fs.appendFile(
+      probeLogPath,
+      `Probe aiService: root=${root}\n`,
+      'utf8',
+    );
+  }
+
+  const entries = await listWorkspaceStorageEntries(scanRoots);
+  if (!entries.length) {
+    await fs.appendFile(
+      probeLogPath,
+      'Probe aiService: no workspaceStorage entries found\n',
+      'utf8',
+    );
+    return { fired: false, logPath: probeLogPath };
+  }
+
+  const workspaceUri = vscode.workspace.workspaceFolders?.[0]?.uri;
+  const target = workspaceUri ? normalizeWorkspaceRef(workspaceUri.toString(true)) : '';
+  const candidates = new Map<string, WorkspaceStorageEntry>();
+  let workspaceMatch: WorkspaceStorageEntry | null = null;
+  const keyPatterns = [
+    /ai/i,
+    /chat/i,
+    /conversation/i,
+    /composer/i,
+    /assistant/i,
+    /cursor/i,
+    /aichat/i,
+    /copilot/i,
+    /prompt/i,
+    /generation/i,
+  ];
+  const preferred = await readAiServiceState(dataDir);
+  if (preferred?.preferredWorkspaceId) {
+    const preferredEntry = entries.find(
+      (entry) => entry.workspaceId === preferred.preferredWorkspaceId,
+    );
+    if (preferredEntry) {
+      candidates.set(preferredEntry.workspaceId, preferredEntry);
+    }
+  }
+
+  if (target) {
+    const match = entries.find(
+      (entry) => entry.ref && normalizeWorkspaceRef(entry.ref) === target,
+    );
+    if (match) {
+      workspaceMatch = match;
+      candidates.set(match.workspaceId, match);
+    }
+  }
+
+  const background = entries
+    .filter((entry) => entry.source === 'background-composer')
+    .sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0))[0];
+  if (background) {
+    candidates.set(background.workspaceId, background);
+  }
+
+  if (!options?.quick) {
+    const entriesWithAiService: WorkspaceStorageEntry[] = [];
+    for (const entry of entries) {
+      const sizes = await readAiServiceSizes(entry.dbPath, context.extensionPath);
+      if (sizes.promptsSize !== null || sizes.generationsSize !== null) {
+        entriesWithAiService.push(entry);
+      }
+    }
+    for (const entry of entriesWithAiService) {
+      candidates.set(entry.workspaceId, entry);
+    }
+  }
+
+  const recentLimit = options?.quick ? 5 : 12;
+  const recent = entries
+    .slice()
+    .sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0))
+    .slice(0, recentLimit);
+  for (const entry of recent) {
+    candidates.set(entry.workspaceId, entry);
+  }
+
+  const candidateList = Array.from(candidates.values());
+  if (!candidateList.length) {
+    await fs.appendFile(
+      probeLogPath,
+      'Probe aiService: no candidates resolved\n',
+      'utf8',
+    );
+    return { fired: false, logPath: probeLogPath };
+  }
+
+  await fs.appendFile(
+    probeLogPath,
+    `Probe aiService: candidates=${candidateList.length}\n`,
+    'utf8',
+  );
+
+  const baseline = new Map<
+    string,
+    {
+      promptsSize: number | null;
+      generationsSize: number | null;
+      entry: WorkspaceStorageEntry;
+      mtimeMs: number | null;
+    }
+  >();
+  for (const entry of candidateList) {
+    const sizes = await readAiServiceSizes(entry.dbPath, context.extensionPath);
+    let mtimeMs: number | null = null;
+    try {
+      mtimeMs = (await fs.stat(entry.dbPath)).mtimeMs;
+    } catch {
+      mtimeMs = null;
+    }
+    baseline.set(entry.workspaceId, {
+      promptsSize: sizes.promptsSize,
+      generationsSize: sizes.generationsSize,
+      entry,
+      mtimeMs,
+    });
+  }
+
+  const start = Date.now();
+  let fired = false;
+  let firedEntry: WorkspaceStorageEntry | null = null;
+  let mtimeLeader: WorkspaceStorageEntry | null = null;
+  const deepProbeTargets: WorkspaceStorageEntry[] = [];
+  const deepProbeBaseline = new Map<string, Map<string, number>>();
+  const deepProbeBaselineAll = new Map<string, Map<string, number>>();
+
+  if (!options?.quick) {
+    if (workspaceMatch) {
+      deepProbeTargets.push(workspaceMatch);
+    }
+    for (const entry of recent.slice(0, 3)) {
+      if (
+        !deepProbeTargets.find((existing) => existing.workspaceId === entry.workspaceId)
+      ) {
+        deepProbeTargets.push(entry);
+      }
+    }
+    for (const entry of deepProbeTargets) {
+      const snapshot = await readKeyLengths(
+        entry.dbPath,
+        context.extensionPath,
+        keyPatterns,
+      );
+      deepProbeBaseline.set(entry.workspaceId, snapshot);
+      if (entry.workspaceId === workspaceMatch?.workspaceId) {
+        const allSnapshot = await readKeyLengths(
+          entry.dbPath,
+          context.extensionPath,
+          null,
+        );
+        deepProbeBaselineAll.set(entry.workspaceId, allSnapshot);
+      }
+    }
+  }
+
+  while (Date.now() - start < timeoutMs) {
+    for (const record of baseline.values()) {
+      let nextMtimeMs: number | null = null;
+      try {
+        nextMtimeMs = (await fs.stat(record.entry.dbPath)).mtimeMs;
+      } catch {
+        nextMtimeMs = null;
+      }
+      if (
+        record.mtimeMs !== null &&
+        nextMtimeMs !== null &&
+        nextMtimeMs <= record.mtimeMs
+      ) {
+        continue;
+      }
+      const next = await readAiServiceSizes(
+        record.entry.dbPath,
+        context.extensionPath,
+      );
+      if (
+        next.promptsSize !== record.promptsSize ||
+        next.generationsSize !== record.generationsSize
+      ) {
+        fired = true;
+        firedEntry = record.entry;
+        break;
+      }
+      record.promptsSize = next.promptsSize;
+      record.generationsSize = next.generationsSize;
+      record.mtimeMs = nextMtimeMs;
+      if (!mtimeLeader || (nextMtimeMs ?? 0) > (mtimeLeader.mtimeMs ?? 0)) {
+        mtimeLeader = record.entry;
+      }
+    }
+    if (fired) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+
+  await fs.appendFile(
+    probeLogPath,
+    `Probe aiService: ${fired ? 'fired' : 'no fire'} (${Math.round(
+      (Date.now() - start) / 1000,
+    )}s)\n`,
+    'utf8',
+  );
+
+  if (fired && firedEntry) {
+    await fs.appendFile(
+      probeLogPath,
+      `Probe aiService: matched ${firedEntry.workspaceId} (${firedEntry.source})\n`,
+      'utf8',
+    );
+    aiServiceStorageCache = {
+      dbPath: firedEntry.dbPath,
+      workspaceId: firedEntry.workspaceId,
+      source: firedEntry.source,
+    };
+    const nextState = preferred ?? {
+      promptCount: 0,
+      generationCount: 0,
+    };
+    if (nextState.preferredWorkspaceId !== firedEntry.workspaceId) {
+      nextState.promptCount = 0;
+      nextState.generationCount = 0;
+    }
+    nextState.workspaceId = firedEntry.workspaceId;
+    nextState.preferredWorkspaceId = firedEntry.workspaceId;
+    nextState.preferredSource = firedEntry.source;
+    nextState.lastCaptureAt = new Date().toISOString();
+    await writeAiServiceState(dataDir, nextState);
+  } else if (workspaceMatch) {
+    const sizes = await readAiServiceSizes(
+      workspaceMatch.dbPath,
+      context.extensionPath,
+    );
+    await fs.appendFile(
+      probeLogPath,
+      `Probe aiService: workspaceMatch=${workspaceMatch.workspaceId} promptsSize=${sizes.promptsSize} generationsSize=${sizes.generationsSize}\n`,
+      'utf8',
+    );
+  }
+
+  const recentEntries = candidateList
+    .slice()
+    .sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0))
+    .slice(0, 5);
+  if (recentEntries.length) {
+    await fs.appendFile(
+      probeLogPath,
+      `Probe aiService: recentDbMtimeTop5\n`,
+      'utf8',
+    );
+    for (const entry of recentEntries) {
+      await fs.appendFile(
+        probeLogPath,
+        `- ${entry.workspaceId} mtime=${entry.mtimeMs ?? 'n/a'} ref=${entry.ref ?? 'n/a'}\n`,
+        'utf8',
+      );
+    }
+  }
+
+  if (!fired && !options?.quick) {
+    for (const entry of deepProbeTargets) {
+      const before = deepProbeBaseline.get(entry.workspaceId) ?? new Map();
+      const after = await readKeyLengths(
+        entry.dbPath,
+        context.extensionPath,
+        keyPatterns,
+      );
+      const changes: Array<{ key: string; delta: number }> = [];
+      for (const [key, afterLen] of after.entries()) {
+        const beforeLen = before.get(key) ?? 0;
+        if (afterLen !== beforeLen) {
+          changes.push({ key, delta: afterLen - beforeLen });
+        }
+      }
+      if (changes.length) {
+        changes.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+        await fs.appendFile(
+          probeLogPath,
+          `Probe aiService: keyDiff ${entry.workspaceId} (${entry.ref ?? 'n/a'})\n`,
+          'utf8',
+        );
+        for (const change of changes.slice(0, 20)) {
+          await fs.appendFile(
+            probeLogPath,
+            `  ${change.key}: delta=${change.delta}\n`,
+            'utf8',
+          );
+        }
+      }
+    }
+  }
+
+  if (!fired && workspaceMatch && !options?.quick) {
+    const before = deepProbeBaselineAll.get(workspaceMatch.workspaceId) ?? new Map();
+    const afterAll = await readKeyLengths(
+      workspaceMatch.dbPath,
+      context.extensionPath,
+      null,
+    );
+    const changes: Array<{ key: string; delta: number }> = [];
+    for (const [key, afterLen] of afterAll.entries()) {
+      const beforeLen = before.get(key) ?? 0;
+      if (afterLen !== beforeLen) {
+        changes.push({ key, delta: afterLen - beforeLen });
+      }
+    }
+    if (changes.length) {
+      changes.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+      await fs.appendFile(
+        probeLogPath,
+        `Probe aiService: rawKeyDiff ${workspaceMatch.workspaceId} (${workspaceMatch.ref ?? 'n/a'})\n`,
+        'utf8',
+      );
+      for (const change of changes.slice(0, 100)) {
+        await fs.appendFile(
+          probeLogPath,
+          `  ${change.key}: delta=${change.delta}\n`,
+          'utf8',
+        );
+      }
+    } else {
+      await fs.appendFile(
+        probeLogPath,
+        `Probe aiService: rawKeyDiff none for ${workspaceMatch.workspaceId}\n`,
+        'utf8',
+      );
+    }
+  }
+
+  return { fired, logPath: probeLogPath };
+}
+
+async function runGlobalStorageProbe(
+  context: vscode.ExtensionContext,
+  dataDir: string,
+  timeoutMs = 10000,
+): Promise<string> {
+  const probeLogPath = path.join(dataDir, 'state', 'global-probe.log');
+  await fs.mkdir(path.dirname(probeLogPath), { recursive: true });
+  await fs.writeFile(
+    probeLogPath,
+    `Global storage probe start: ${new Date().toISOString()}\n`,
+    'utf8',
+  );
+
+  const roots = await getGlobalStorageRoots();
+  await fs.appendFile(
+    probeLogPath,
+    `Global storage probe roots=${roots.length}\n`,
+    'utf8',
+  );
+  for (const root of roots) {
+    await fs.appendFile(probeLogPath, `Global storage root=${root}\n`, 'utf8');
+  }
+
+  const dbEntries: Array<{ dbPath: string; owner: string; root: string }> = [];
+  for (const root of roots) {
+    const rootDb = path.join(root, 'state.vscdb');
+    try {
+      const stat = await fs.stat(rootDb);
+      if (stat.isFile()) {
+        dbEntries.push({ dbPath: rootDb, owner: '(root)', root });
+      }
+    } catch {
+      // ignore
+    }
+    let entries: Array<{ name: string; isDirectory?: () => boolean }> = [];
+    try {
+      entries = await fs.readdir(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory || !entry.isDirectory()) {
+        continue;
+      }
+      const candidate = path.join(root, entry.name, 'state.vscdb');
+      try {
+        const stat = await fs.stat(candidate);
+        if (stat.isFile()) {
+          dbEntries.push({ dbPath: candidate, owner: entry.name, root });
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  await fs.appendFile(
+    probeLogPath,
+    `Global storage probe dbs=${dbEntries.length}\n`,
+    'utf8',
+  );
+
+  const patterns = [/aiService/i, /prompt/i, /generation/i, /chat/i];
+  const baseline = new Map<
+    string,
+    { size: number; mtimeMs: number; keys: Map<string, number> }
+  >();
+
+  for (const entry of dbEntries) {
+    try {
+      const stat = await fs.stat(entry.dbPath);
+      const keys = await readKeyLengths(
+        entry.dbPath,
+        context.extensionPath,
+        patterns,
+      );
+      baseline.set(entry.dbPath, {
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        keys,
+      });
+      if (keys.size > 0) {
+        await fs.appendFile(
+          probeLogPath,
+          `Global storage probe hit: ${entry.owner} (${entry.dbPath}) keys=${keys.size}\n`,
+          'utf8',
+        );
+        for (const key of Array.from(keys.keys()).slice(0, 20)) {
+          await fs.appendFile(probeLogPath, `  ${key}\n`, 'utf8');
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const start = Date.now();
+  const changed = new Map<
+    string,
+    { size: number; mtimeMs: number; delta: number; keys: Map<string, number> }
+  >();
+
+  while (Date.now() - start < timeoutMs) {
+    for (const entry of dbEntries) {
+      const before = baseline.get(entry.dbPath);
+      if (!before) {
+        continue;
+      }
+      try {
+        const stat = await fs.stat(entry.dbPath);
+        if (stat.size !== before.size || stat.mtimeMs !== before.mtimeMs) {
+          const keys = await readKeyLengths(
+            entry.dbPath,
+            context.extensionPath,
+            patterns,
+          );
+          changed.set(entry.dbPath, {
+            size: stat.size,
+            mtimeMs: stat.mtimeMs,
+            delta: stat.size - before.size,
+            keys,
+          });
+          baseline.set(entry.dbPath, {
+            size: stat.size,
+            mtimeMs: stat.mtimeMs,
+            keys,
+          });
+        }
+      } catch {
+        // ignore
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+
+  await fs.appendFile(
+    probeLogPath,
+    `Global storage probe changed=${changed.size}\n`,
+    'utf8',
+  );
+  const topChanged = Array.from(changed.entries()).sort(
+    (a, b) => Math.abs(b[1].delta) - Math.abs(a[1].delta),
+  );
+  for (const [dbPath, info] of topChanged.slice(0, 10)) {
+    await fs.appendFile(
+      probeLogPath,
+      `- ${dbPath} delta=${info.delta} size=${info.size} mtime=${info.mtimeMs} keys=${info.keys.size}\n`,
+      'utf8',
+    );
+    for (const key of Array.from(info.keys.keys()).slice(0, 20)) {
+      await fs.appendFile(probeLogPath, `  ${key}\n`, 'utf8');
+    }
+  }
+
+  return probeLogPath;
+}
+
+async function runWorkspaceStorageProbe(
+  context: vscode.ExtensionContext,
+  dataDir: string,
+  timeoutMs = 10000,
+  options?: { quick?: boolean },
+): Promise<string> {
+  const probeLogPath = path.join(dataDir, 'state', 'workspace-probe.log');
+  await fs.mkdir(path.dirname(probeLogPath), { recursive: true });
+  await fs.writeFile(
+    probeLogPath,
+    `Workspace storage probe start: ${new Date().toISOString()}\n`,
+    'utf8',
+  );
+
+  let workspaceMatch:
+    | { dbPath: string; workspaceId: string; source: string }
+    | null = null;
+  let entries: WorkspaceStorageEntry[] = [];
+
+  if (options?.quick) {
+    const roots = await getWorkspaceStorageRootsQuick();
+    const preferred = await readAiServiceState(dataDir);
+    if (preferred?.preferredWorkspaceId) {
+      for (const root of roots) {
+        const dbPath = path.join(
+          root,
+          preferred.preferredWorkspaceId,
+          'state.vscdb',
+        );
+        try {
+          await fs.stat(dbPath);
+          workspaceMatch = {
+            dbPath,
+            workspaceId: preferred.preferredWorkspaceId,
+            source: 'preferred',
+          };
+          break;
+        } catch {
+          // ignore
+        }
+      }
+    }
+    entries = workspaceMatch
+      ? [
+          {
+            dbPath: workspaceMatch.dbPath,
+            workspaceId: workspaceMatch.workspaceId,
+            source: workspaceMatch.source,
+          },
+        ]
+      : await listWorkspaceStorageEntries(roots);
+  } else {
+    workspaceMatch = await resolveWorkspaceStorageDb();
+    entries = await listWorkspaceStorageEntries();
+  }
+
+  await fs.appendFile(
+    probeLogPath,
+    `Workspace storage probe entries=${entries.length}\n`,
+    'utf8',
+  );
+
+  if (options?.quick) {
+    await fs.appendFile(probeLogPath, 'Workspace storage probe quick=true\n', 'utf8');
+  }
+  if (workspaceMatch) {
+    await fs.appendFile(
+      probeLogPath,
+      `Workspace storage probe match=${workspaceMatch.workspaceId} source=${workspaceMatch.source} db=${workspaceMatch.dbPath}\n`,
+      'utf8',
+    );
+  } else {
+    await fs.appendFile(
+      probeLogPath,
+      'Workspace storage probe match=n/a\n',
+      'utf8',
+    );
+  }
+
+  const baselineStats = new Map<
+    string,
+    { size: number; mtimeMs: number; workspaceId: string; ref?: string | null }
+  >();
+  for (const entry of entries) {
+    try {
+      const stat = await fs.stat(entry.dbPath);
+      baselineStats.set(entry.dbPath, {
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        workspaceId: entry.workspaceId,
+        ref: entry.ref ?? null,
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  const workspaceBaseline =
+    workspaceMatch && !options?.quick
+      ? await readKeyLengths(
+          workspaceMatch.dbPath,
+          context.extensionPath,
+          null,
+        )
+      : null;
+
+  const start = Date.now();
+  const changed = new Map<
+    string,
+    { size: number; mtimeMs: number; delta: number; entry?: WorkspaceStorageEntry }
+  >();
+
+  while (Date.now() - start < timeoutMs) {
+    for (const [dbPath, before] of baselineStats.entries()) {
+      try {
+        const stat = await fs.stat(dbPath);
+        if (stat.size !== before.size || stat.mtimeMs !== before.mtimeMs) {
+          const entry = entries.find((e) => e.dbPath === dbPath);
+          changed.set(dbPath, {
+            size: stat.size,
+            mtimeMs: stat.mtimeMs,
+            delta: stat.size - before.size,
+            entry,
+          });
+          baselineStats.set(dbPath, {
+            size: stat.size,
+            mtimeMs: stat.mtimeMs,
+            workspaceId: before.workspaceId,
+            ref: before.ref,
+          });
+        }
+      } catch {
+        // ignore
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+
+  await fs.appendFile(
+    probeLogPath,
+    `Workspace storage probe changed=${changed.size}\n`,
+    'utf8',
+  );
+
+  const topChanged = Array.from(changed.entries()).sort(
+    (a, b) => Math.abs(b[1].delta) - Math.abs(a[1].delta),
+  );
+  for (const [dbPath, info] of topChanged.slice(0, 10)) {
+    await fs.appendFile(
+      probeLogPath,
+      `- ${dbPath} delta=${info.delta} size=${info.size} mtime=${info.mtimeMs} workspaceId=${info.entry?.workspaceId ?? 'n/a'} ref=${info.entry?.ref ?? 'n/a'}\n`,
+      'utf8',
+    );
+  }
+
+  if (workspaceMatch && !options?.quick) {
+    const after = await readKeyLengths(
+      workspaceMatch.dbPath,
+      context.extensionPath,
+      null,
+    );
+    const chatKeys = await readKeysLike(
+      workspaceMatch.dbPath,
+      context.extensionPath,
+      ['%aichat%', '%chatdata%', '%aiService%', '%composer%', '%chat%'],
+    );
+    if (chatKeys.length > 0) {
+      await fs.appendFile(
+        probeLogPath,
+        `Workspace storage probe chatKeys=${chatKeys.length}\n`,
+        'utf8',
+      );
+      for (const hit of chatKeys.slice(0, 50)) {
+        await fs.appendFile(
+          probeLogPath,
+          `  ${hit.key}: len=${hit.len}\n`,
+          'utf8',
+        );
+      }
+    } else {
+      await fs.appendFile(
+        probeLogPath,
+        'Workspace storage probe chatKeys=0\n',
+        'utf8',
+      );
+    }
+    const before = workspaceBaseline ?? new Map();
+    const changes: Array<{ key: string; delta: number }> = [];
+    for (const [key, afterLen] of after.entries()) {
+      const beforeLen = before.get(key) ?? 0;
+      if (afterLen !== beforeLen) {
+        changes.push({ key, delta: afterLen - beforeLen });
+      }
+    }
+    if (changes.length) {
+      changes.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+      await fs.appendFile(
+        probeLogPath,
+        `Workspace storage probe keyDiff ${workspaceMatch.workspaceId}\n`,
+        'utf8',
+      );
+      for (const change of changes.slice(0, 200)) {
+        await fs.appendFile(
+          probeLogPath,
+          `  ${change.key}: delta=${change.delta}\n`,
+          'utf8',
+        );
+      }
+    } else {
+      await fs.appendFile(
+        probeLogPath,
+        `Workspace storage probe keyDiff none for ${workspaceMatch.workspaceId}\n`,
+        'utf8',
+      );
+    }
+  } else if (workspaceMatch && options?.quick) {
+    await fs.appendFile(
+      probeLogPath,
+      'Workspace storage probe quick: skipped key diff.\n',
+      'utf8',
+    );
+  }
+
+  return probeLogPath;
+}
+
+async function runExtensionHostProbe(
+  dataDir: string,
+  timeoutMs = 15000,
+): Promise<string> {
+  const probeLogPath = path.join(dataDir, 'state', 'exthost-probe.log');
+  await fs.mkdir(path.dirname(probeLogPath), { recursive: true });
+  await fs.writeFile(
+    probeLogPath,
+    `Extension host probe start: ${new Date().toISOString()}\n`,
+    'utf8',
+  );
+
+  const roots = [
+    path.join(os.homedir(), '.cursor-server', 'data', 'User', 'logs'),
+    path.join(os.homedir(), '.config', 'Cursor', 'logs'),
+    path.join(os.homedir(), '.cursor', 'logs'),
+    '/mnt/c/Users/khali/AppData/Roaming/Cursor/logs',
+  ];
+  const existingRoots: string[] = [];
+  for (const root of roots) {
+    try {
+      const stat = await fs.stat(root);
+      if (stat.isDirectory()) {
+        existingRoots.push(root);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  await fs.appendFile(
+    probeLogPath,
+    `Extension host probe roots=${existingRoots.length}\n`,
+    'utf8',
+  );
+  for (const root of existingRoots) {
+    await fs.appendFile(probeLogPath, `Extension host root=${root}\n`, 'utf8');
+  }
+
+  const baseline = new Map<string, { size: number; mtimeMs: number }>();
+  const collectFiles = async () => {
+    const files: string[] = [];
+    const exts = ['.log', '.jsonl', '.txt'];
+    const walk = async (dir: string, depth: number) => {
+      if (depth < 0) {
+        return;
+      }
+      let entries: Array<{ name: string; isDirectory?: () => boolean; isFile?: () => boolean }> =
+        [];
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory && entry.isDirectory()) {
+          await walk(full, depth - 1);
+          continue;
+        }
+        if (entry.isFile && entry.isFile()) {
+          if (exts.some((ext) => full.endsWith(ext))) {
+            if (full.includes(`${path.sep}output_`) || /exthost/i.test(full)) {
+              files.push(full);
+            }
+          }
+        }
+      }
+    };
+
+    for (const root of existingRoots) {
+      await walk(root, 6);
+    }
+    return files;
+  };
+
+  const files = await collectFiles();
+  await fs.appendFile(
+    probeLogPath,
+    `Extension host probe files=${files.length}\n`,
+    'utf8',
+  );
+  for (const file of files.slice(0, 20)) {
+    await fs.appendFile(probeLogPath, `  ${file}\n`, 'utf8');
+  }
+
+  for (const file of files) {
+    try {
+      const stat = await fs.stat(file);
+      baseline.set(file, { size: stat.size, mtimeMs: stat.mtimeMs });
+    } catch {
+      // ignore
+    }
+  }
+
+  const start = Date.now();
+  const changed = new Map<string, { size: number; mtimeMs: number; delta: number }>();
+  while (Date.now() - start < timeoutMs) {
+    for (const [file, before] of baseline.entries()) {
+      try {
+        const stat = await fs.stat(file);
+        if (stat.size !== before.size || stat.mtimeMs !== before.mtimeMs) {
+          changed.set(file, {
+            size: stat.size,
+            mtimeMs: stat.mtimeMs,
+            delta: stat.size - before.size,
+          });
+          baseline.set(file, { size: stat.size, mtimeMs: stat.mtimeMs });
+        }
+      } catch {
+        // ignore
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+
+  await fs.appendFile(
+    probeLogPath,
+    `Extension host probe changed=${changed.size}\n`,
+    'utf8',
+  );
+  const topChanged = Array.from(changed.entries()).sort(
+    (a, b) => Math.abs(b[1].delta) - Math.abs(a[1].delta),
+  );
+  for (const [file, info] of topChanged.slice(0, 10)) {
+    await fs.appendFile(
+      probeLogPath,
+      `- ${file} delta=${info.delta} size=${info.size} mtime=${info.mtimeMs}\n`,
+      'utf8',
+    );
+  }
+
+  for (const [file] of topChanged.slice(0, 3)) {
+    try {
+      const stat = await fs.stat(file);
+      const readSize = Math.min(4096, stat.size);
+      const fd = await fs.open(file, 'r');
+      const buffer = Buffer.alloc(readSize);
+      await fd.read(buffer, 0, readSize, stat.size - readSize);
+      await fd.close();
+      const tail = buffer.toString('utf8');
+      await fs.appendFile(
+        probeLogPath,
+        `\n--- tail ${file} ---\n${tail}\n`,
+        'utf8',
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  return probeLogPath;
+}
+
+async function runAppDataActivityProbe(
+  dataDir: string,
+  timeoutMs = 15000,
+): Promise<string> {
+  const probeLogPath = path.join(dataDir, 'state', 'appdata-probe.log');
+  await fs.mkdir(path.dirname(probeLogPath), { recursive: true });
+  await fs.writeFile(
+    probeLogPath,
+    `AppData probe start: ${new Date().toISOString()}\n`,
+    'utf8',
+  );
+  await fs.appendFile(
+    probeLogPath,
+    `AppData probe platform=${process.platform} home=${os.homedir()}\n`,
+    'utf8',
+  );
+
+  const roots: string[] = [];
+  const appDataWsl = await getWindowsAppDataWsl();
+  const localAppDataWsl = await getWindowsLocalAppDataWsl();
+  if (process.platform === 'win32') {
+    const appDataWin = process.env.APPDATA;
+    const localAppDataWin = process.env.LOCALAPPDATA;
+    if (appDataWin) {
+      roots.push(path.join(appDataWin, 'Cursor'));
+    }
+    if (localAppDataWin) {
+      roots.push(path.join(localAppDataWin, 'Cursor'));
+    }
+  }
+  if (appDataWsl) {
+    roots.push(path.join(appDataWsl, 'Cursor'));
+  }
+  if (localAppDataWsl) {
+    roots.push(path.join(localAppDataWsl, 'Cursor'));
+  }
+  const explicitRoaming = '/mnt/c/Users/khali/AppData/Roaming/Cursor';
+  const explicitLocal = '/mnt/c/Users/khali/AppData/Local/Cursor';
+  if (!roots.includes(explicitRoaming)) {
+    roots.push(explicitRoaming);
+  }
+  if (!roots.includes(explicitLocal)) {
+    roots.push(explicitLocal);
+  }
+
+  const existingRoots: string[] = [];
+  for (const root of roots) {
+    try {
+      const stat = await fs.stat(root);
+      if (stat.isDirectory()) {
+        existingRoots.push(root);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  await fs.appendFile(
+    probeLogPath,
+    `AppData probe roots=${existingRoots.length}\n`,
+    'utf8',
+  );
+  await fs.appendFile(
+    probeLogPath,
+    `AppData probe appDataWsl=${appDataWsl ?? 'n/a'} localAppDataWsl=${localAppDataWsl ?? 'n/a'}\n`,
+    'utf8',
+  );
+  for (const root of existingRoots) {
+    await fs.appendFile(probeLogPath, `AppData root=${root}\n`, 'utf8');
+  }
+  if (existingRoots.length === 0) {
+    await fs.appendFile(
+      probeLogPath,
+      'AppData probe: no existing roots\n',
+      'utf8',
+    );
+  }
+
+  await fs.appendFile(probeLogPath, 'AppData probe stage=baseline\n', 'utf8');
+  const baseline = new Map<string, { size: number; mtimeMs: number }>();
+  const collectFiles = async () => {
+    const files: string[] = [];
+    const exts = ['.log', '.json', '.jsonl', '.txt', '.db', '.sqlite', '.sqlite3', '.ldb'];
+    const start = Date.now();
+    let truncated = false;
+    const walk = async (dir: string, depth: number) => {
+      if (depth < 0) {
+        return;
+      }
+      if (Date.now() - start > 6000) {
+        truncated = true;
+        return;
+      }
+      let entries: Array<{ name: string; isDirectory?: () => boolean; isFile?: () => boolean }> =
+        [];
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory && entry.isDirectory()) {
+          if (
+            entry.name === 'Cache' ||
+            entry.name === 'GPUCache' ||
+            entry.name === 'logs'
+          ) {
+            continue;
+          }
+          await walk(full, depth - 1);
+          continue;
+        }
+        if (entry.isFile && entry.isFile()) {
+          if (exts.some((ext) => full.endsWith(ext))) {
+            files.push(full);
+            if (files.length >= 5000) {
+              truncated = true;
+              return;
+            }
+          }
+        }
+      }
+    };
+    for (const root of existingRoots) {
+      await walk(root, 3);
+    }
+    return { files, truncated, elapsedMs: Date.now() - start };
+  };
+
+  let files: string[] = [];
+  let truncated = false;
+  let collectElapsedMs = 0;
+  try {
+    await fs.appendFile(probeLogPath, 'AppData probe stage=collect\n', 'utf8');
+    const result = await collectFiles();
+    files = result.files;
+    truncated = result.truncated;
+    collectElapsedMs = result.elapsedMs;
+  } catch (error) {
+    await fs.appendFile(
+      probeLogPath,
+      `AppData probe error: ${error instanceof Error ? error.message : String(error)}\n`,
+      'utf8',
+    );
+  }
+  await fs.appendFile(
+    probeLogPath,
+    `AppData probe files=${files.length} truncated=${truncated} collectMs=${collectElapsedMs}\n`,
+    'utf8',
+  );
+  for (const file of files.slice(0, 20)) {
+    await fs.appendFile(probeLogPath, `  ${file}\n`, 'utf8');
+  }
+
+  await fs.appendFile(probeLogPath, 'AppData probe stage=stat\n', 'utf8');
+  for (const file of files) {
+    try {
+      const stat = await fs.stat(file);
+      baseline.set(file, { size: stat.size, mtimeMs: stat.mtimeMs });
+    } catch {
+      // ignore
+    }
+  }
+
+  const start = Date.now();
+  const changed = new Map<string, { size: number; mtimeMs: number; delta: number }>();
+  await fs.appendFile(probeLogPath, 'AppData probe stage=watch\n', 'utf8');
+  while (Date.now() - start < timeoutMs) {
+    for (const [file, before] of baseline.entries()) {
+      try {
+        const stat = await fs.stat(file);
+        if (stat.size !== before.size || stat.mtimeMs !== before.mtimeMs) {
+          changed.set(file, {
+            size: stat.size,
+            mtimeMs: stat.mtimeMs,
+            delta: stat.size - before.size,
+          });
+          baseline.set(file, { size: stat.size, mtimeMs: stat.mtimeMs });
+        }
+      } catch {
+        // ignore
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+
+  await fs.appendFile(probeLogPath, 'AppData probe stage=report\n', 'utf8');
+  await fs.appendFile(
+    probeLogPath,
+    `AppData probe changed=${changed.size}\n`,
+    'utf8',
+  );
+  const topChanged = Array.from(changed.entries()).sort(
+    (a, b) => Math.abs(b[1].delta) - Math.abs(a[1].delta),
+  );
+  for (const [file, info] of topChanged.slice(0, 10)) {
+    await fs.appendFile(
+      probeLogPath,
+      `- ${file} delta=${info.delta} size=${info.size} mtime=${info.mtimeMs}\n`,
+      'utf8',
+    );
+  }
+
+  for (const [file] of topChanged.slice(0, 3)) {
+    try {
+      const stat = await fs.stat(file);
+      const readSize = Math.min(4096, stat.size);
+      const fd = await fs.open(file, 'r');
+      const buffer = Buffer.alloc(readSize);
+      await fd.read(buffer, 0, readSize, stat.size - readSize);
+      await fd.close();
+      const tail = buffer.toString('utf8');
+      await fs.appendFile(
+        probeLogPath,
+        `\n--- tail ${file} ---\n${tail}\n`,
+        'utf8',
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  return probeLogPath;
+}
+
+async function runLogProbe(
+  dataDir: string,
+  timeoutMs = 45000,
+): Promise<string> {
+  const probeLogPath = path.join(dataDir, 'state', 'log-probe.log');
+  await fs.mkdir(path.dirname(probeLogPath), { recursive: true });
+  await fs.writeFile(
+    probeLogPath,
+    `Log probe start: ${new Date().toISOString()}\n`,
+    'utf8',
+  );
+
+  const roots = [
+    path.join(os.homedir(), '.cursor-server', 'data', 'User', 'logs'),
+    path.join(os.homedir(), '.config', 'Cursor', 'logs'),
+    path.join(os.homedir(), '.cursor', 'logs'),
+    '/mnt/c/Users/khali/AppData/Roaming/Cursor/logs',
+  ];
+  const existingRoots: string[] = [];
+  for (const root of roots) {
+    try {
+      const stat = await fs.stat(root);
+      if (stat.isDirectory()) {
+        existingRoots.push(root);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  await fs.appendFile(
+    probeLogPath,
+    `Log probe roots=${existingRoots.length}\n`,
+    'utf8',
+  );
+  for (const root of existingRoots) {
+    await fs.appendFile(probeLogPath, `Log probe root=${root}\n`, 'utf8');
+  }
+
+  const baseline = new Map<string, { size: number; mtimeMs: number }>();
+  const collectFiles = async () => {
+    const files: string[] = [];
+    const exts = ['.log', '.jsonl', '.txt'];
+    const maxFiles = 2000;
+    const deadline = Date.now() + Math.min(timeoutMs, 12000);
+    let truncated = false;
+    const walk = async (dir: string, depth: number) => {
+      if (depth < 0 || truncated) {
+        return;
+      }
+      if (Date.now() > deadline || files.length >= maxFiles) {
+        truncated = true;
+        return;
+      }
+      let entries: Array<{ name: string; isDirectory?: () => boolean; isFile?: () => boolean }> =
+        [];
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (truncated) {
+          break;
+        }
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory && entry.isDirectory()) {
+          await walk(full, depth - 1);
+          continue;
+        }
+        if (entry.isFile && entry.isFile()) {
+          if (exts.some((ext) => full.endsWith(ext))) {
+            files.push(full);
+            if (files.length >= maxFiles) {
+              truncated = true;
+              break;
+            }
+          }
+        }
+      }
+    };
+
+    for (const root of existingRoots) {
+      await walk(root, 3);
+    }
+    return { files, truncated };
+  };
+
+  await fs.appendFile(probeLogPath, 'Log probe stage=collect\n', 'utf8');
+  const collectStart = Date.now();
+  const { files, truncated } = await collectFiles();
+  const collectMs = Date.now() - collectStart;
+  await fs.appendFile(
+    probeLogPath,
+    `Log probe files=${files.length} truncated=${truncated} collectMs=${collectMs}\n`,
+    'utf8',
+  );
+
+  for (const file of files) {
+    try {
+      const stat = await fs.stat(file);
+      baseline.set(file, { size: stat.size, mtimeMs: stat.mtimeMs });
+    } catch {
+      // ignore
+    }
+  }
+
+  const start = Date.now();
+  const changed = new Map<
+    string,
+    { size: number; mtimeMs: number; delta: number }
+  >();
+
+  while (Date.now() - start < timeoutMs) {
+    for (const [file, before] of baseline.entries()) {
+      try {
+        const stat = await fs.stat(file);
+        if (stat.size !== before.size || stat.mtimeMs !== before.mtimeMs) {
+          changed.set(file, {
+            size: stat.size,
+            mtimeMs: stat.mtimeMs,
+            delta: stat.size - before.size,
+          });
+          baseline.set(file, { size: stat.size, mtimeMs: stat.mtimeMs });
+        }
+      } catch {
+        // ignore
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+
+  await fs.appendFile(
+    probeLogPath,
+    `Log probe changed=${changed.size}\n`,
+    'utf8',
+  );
+
+  const topChanged = Array.from(changed.entries()).sort(
+    (a, b) => Math.abs(b[1].delta) - Math.abs(a[1].delta),
+  );
+  for (const [file, info] of topChanged.slice(0, 10)) {
+    await fs.appendFile(
+      probeLogPath,
+      `- ${file} delta=${info.delta} size=${info.size} mtime=${info.mtimeMs}\n`,
+      'utf8',
+    );
+  }
+
+  for (const [file] of topChanged.slice(0, 3)) {
+    try {
+      const stat = await fs.stat(file);
+      const readSize = Math.min(4096, stat.size);
+      const fd = await fs.open(file, 'r');
+      const buffer = Buffer.alloc(readSize);
+      await fd.read(buffer, 0, readSize, stat.size - readSize);
+      await fd.close();
+      const tail = buffer.toString('utf8');
+      await fs.appendFile(
+        probeLogPath,
+        `\n--- tail ${file} ---\n${tail}\n`,
+        'utf8',
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  return probeLogPath;
+}
+
+async function runHookExecProbe(
+  dataDir: string,
+  timeoutMs = 10000,
+): Promise<{ fired: boolean; logPath: string }> {
+  const probeLogPath = path.join(dataDir, 'state', 'hook-exec-probe.log');
+  await fs.mkdir(path.dirname(probeLogPath), { recursive: true });
+  await fs.writeFile(
+    probeLogPath,
+    `Hook exec probe start: ${new Date().toISOString()}\n`,
+    'utf8',
+  );
+
+  const hookExecPath = path.join(dataDir, 'hook-exec.log');
+  try {
+    await fs.stat(hookExecPath);
+  } catch {
+    await fs.appendFile(
+      probeLogPath,
+      `Hook exec probe: missing hook-exec.log at ${hookExecPath}\n`,
+      'utf8',
+    );
+    return { fired: false, logPath: probeLogPath };
+  }
+
+  const beforeTail = await readFileTail(hookExecPath, 8000).catch(() => '');
+  const beforeStats = parseHookExecLogStats(beforeTail);
+  await fs.appendFile(
+    probeLogPath,
+    `Hook exec probe before: total=${beforeStats.total} recent5m=${beforeStats.recent5m} last=${beforeStats.lastExecAt ?? 'n/a'}\n`,
+    'utf8',
+  );
+
+  let fired = false;
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const afterTail = await readFileTail(hookExecPath, 8000).catch(() => '');
+    const afterStats = parseHookExecLogStats(afterTail);
+    if (afterStats.total > beforeStats.total) {
+      fired = true;
+      await fs.appendFile(
+        probeLogPath,
+        `Hook exec probe after: total=${afterStats.total} recent5m=${afterStats.recent5m} last=${afterStats.lastExecAt ?? 'n/a'}\n`,
+        'utf8',
+      );
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+
+  await fs.appendFile(
+    probeLogPath,
+    `Hook exec probe: ${fired ? 'fired' : 'no fire'} (${Math.round(
+      (Date.now() - start) / 1000,
+    )}s)\n`,
+    'utf8',
+  );
+
+  return { fired, logPath: probeLogPath };
+}
+
+async function runFullCaptureProbe(
+  context: vscode.ExtensionContext,
+  dataDir: string,
+  timeoutMs = 12000,
+): Promise<string> {
+  const probeLogPath = path.join(dataDir, 'state', 'full-probe.log');
+  await fs.mkdir(path.dirname(probeLogPath), { recursive: true });
+  await fs.writeFile(
+    probeLogPath,
+    `Full capture probe start: ${new Date().toISOString()} (timeout ${timeoutMs}ms)\n`,
+    'utf8',
+  );
+
+  const results: Array<{
+    label: string;
+    fired?: boolean;
+    logPath: string;
+  }> = [];
+
+  const steps: Array<{
+    label: string;
+    run: () => Promise<{ fired?: boolean; logPath: string }>;
+  }> = [
+    {
+      label: 'hook-exec',
+      run: async () => runHookExecProbe(dataDir, timeoutMs),
+    },
+    {
+      label: 'aiService',
+      run: async () =>
+        runAiServiceProbe(context, dataDir, timeoutMs, { quick: true }),
+    },
+    {
+      label: 'workspaceStorage',
+      run: async () => ({
+        logPath: await runWorkspaceStorageProbe(context, dataDir, timeoutMs, {
+          quick: true,
+        }),
+      }),
+    },
+    {
+      label: 'globalStorage',
+      run: async () => ({
+        logPath: await runGlobalStorageProbe(context, dataDir, timeoutMs),
+      }),
+    },
+    {
+      label: 'appdata',
+      run: async () => ({
+        logPath: await runAppDataActivityProbe(dataDir, timeoutMs),
+      }),
+    },
+    {
+      label: 'logs',
+      run: async () => ({
+        logPath: await runLogProbe(dataDir, timeoutMs),
+      }),
+    },
+  ];
+
+  for (const step of steps) {
+    await fs.appendFile(
+      probeLogPath,
+      `Full capture probe step start: ${step.label}\n`,
+      'utf8',
+    );
+    try {
+      const result = await step.run();
+      results.push({ label: step.label, ...result });
+      await fs.appendFile(
+        probeLogPath,
+        `Full capture probe step done: ${step.label}\n`,
+        'utf8',
+      );
+    } catch (error) {
+      await fs.appendFile(
+        probeLogPath,
+        `- ${step.label} error: ${
+          error instanceof Error ? error.message : String(error)
+        }\n`,
+        'utf8',
+      );
+    }
+  }
+
+  await fs.appendFile(probeLogPath, 'Full capture probe results:\n', 'utf8');
+  for (const result of results) {
+    const fired =
+      typeof result.fired === 'boolean'
+        ? result.fired
+          ? 'fired'
+          : 'no fire'
+        : 'n/a';
+    await fs.appendFile(
+      probeLogPath,
+      `- ${result.label}: ${fired} (${result.logPath})\n`,
+      'utf8',
+    );
+  }
+
+  return probeLogPath;
+}
+
 function buildLearnedScorer(model: GpModel) {
   return (features: FeatureVector) => {
     const score = evaluateProgram(model.program, features);
@@ -907,11 +3675,49 @@ async function readFileIfExists(filePath: string): Promise<string | null> {
 
 async function readLastEventRecord(
   dataDir: string,
-): Promise<{ ts?: string } | null> {
+): Promise<{ ts?: string; hook_event_name?: string; conversation_id?: string } | null> {
   const filePath = path.join(dataDir, 'state', 'last-event.json');
   try {
     const raw = await fs.readFile(filePath, 'utf8');
-    const parsed = JSON.parse(raw) as { ts?: string };
+    const parsed = JSON.parse(raw) as {
+      ts?: string;
+      hook_event_name?: string;
+      conversation_id?: string;
+    };
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function readLastAgentEventRecord(
+  dataDir: string,
+): Promise<{ ts?: string; hook_event_name?: string; conversation_id?: string } | null> {
+  const filePath = path.join(dataDir, 'state', 'last-agent-event.json');
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as {
+      ts?: string;
+      hook_event_name?: string;
+      conversation_id?: string;
+    };
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function readLastSelfCheckRecord(
+  dataDir: string,
+): Promise<{ ts?: string; hook_event_name?: string; conversation_id?: string } | null> {
+  const filePath = path.join(dataDir, 'state', 'last-self-check.json');
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as {
+      ts?: string;
+      hook_event_name?: string;
+      conversation_id?: string;
+    };
     return parsed;
   } catch {
     return null;
@@ -1272,13 +4078,38 @@ function isThreadAtlasCommand(command: string | undefined): boolean {
   return lower.includes('thread-atlas-hook') || lower.includes('threadatlashook');
 }
 
+function stripSurroundingQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function isSyntheticConversationId(conversationId: string | undefined): boolean {
+  if (!conversationId) {
+    return false;
+  }
+  return (
+    conversationId.startsWith('force-') ||
+    conversationId.startsWith('verify-') ||
+    conversationId.startsWith('sim-') ||
+    conversationId.startsWith('cli-test-') ||
+    conversationId.startsWith('manual-') ||
+    conversationId.startsWith('win-test-')
+  );
+}
+
 async function cleanupRedundantThreadAtlasInstalls(options: {
-  activeHooksPath: string;
+  activeHooksPaths: string[];
   candidateHooksPaths: string[];
 }): Promise<string[]> {
   const cleaned: string[] = [];
+  const activeSet = new Set(
+    options.activeHooksPaths.filter((item) => typeof item === 'string'),
+  );
   for (const hooksPath of options.candidateHooksPaths) {
-    if (hooksPath === options.activeHooksPath) {
+    if (activeSet.has(hooksPath)) {
       continue;
     }
 
@@ -1326,7 +4157,7 @@ async function cleanupRedundantThreadAtlasInstalls(options: {
 
 async function areHooksInstalled(hooksPath: string, runnerCommand: string) {
   const { hooksRoot } = await readHooksConfig(hooksPath);
-  return HOOK_EVENTS.every((eventName) =>
+  return REQUIRED_HOOK_EVENTS.every((eventName) =>
     extractCommands(hooksRoot[eventName]).includes(runnerCommand),
   );
 }
@@ -1536,6 +4367,12 @@ async function writeSimulatedEvents(
 
 export async function activate(context: vscode.ExtensionContext) {
   console.log('Cursor Thread Atlas extension is now active.');
+  // Used to hide dev-only commands from the command palette in production.
+  await vscode.commands.executeCommand(
+    'setContext',
+    'threadAtlas.devMode',
+    context.extensionMode === vscode.ExtensionMode.Development,
+  );
 
   await ensureStorageFolders(context);
   try {
@@ -1625,6 +4462,22 @@ export async function activate(context: vscode.ExtensionContext) {
         context.globalStorageUri.fsPath,
       )
     : runnerCommand;
+  const legacyWslRunnerCommandNoCd = isWslRemote
+    ? buildLegacyWslRunnerCommand(
+        process.execPath,
+        runnerPath,
+        context.globalStorageUri.fsPath,
+        runnerWrapperPath,
+      )
+    : runnerCommand;
+  const legacyWslRunnerCommandCmd = isWslRemote
+    ? buildLegacyWslRunnerCommandCmd(
+        process.execPath,
+        runnerPath,
+        context.globalStorageUri.fsPath,
+        runnerWrapperPath,
+      )
+    : runnerCommand;
   let hooksTargets = await resolveHooksTargets();
   let hooksPath = hooksTargets.primary;
   let extraHooksTargets: string[] = [];
@@ -1664,6 +4517,8 @@ export async function activate(context: vscode.ExtensionContext) {
     wslRunnerCommand,
     legacyRunnerCommand,
     legacyWslRunnerCommand,
+    legacyWslRunnerCommandNoCd,
+    legacyWslRunnerCommandCmd,
     legacyWrapperCommand,
     setupRecord,
     hooksServicePaths: [
@@ -1673,18 +4528,36 @@ export async function activate(context: vscode.ExtensionContext) {
     isWsl: isWslRemote,
     forceWindowsService: windowsHookService,
   });
+  try {
+    await pruneHookChains(context.globalStorageUri.fsPath, [
+      runnerCommand,
+      wslRunnerCommand,
+      legacyRunnerCommand,
+      legacyWslRunnerCommand,
+      legacyWslRunnerCommandNoCd,
+      legacyWslRunnerCommandCmd,
+      legacyWrapperCommand ?? '',
+    ]);
+  } catch {
+    // ignore prune failures
+  }
   await pruneHookChains(context.globalStorageUri.fsPath, [
     legacyRunnerCommand,
     legacyWslRunnerCommand,
+    legacyWslRunnerCommandNoCd,
+    legacyWslRunnerCommandCmd,
     legacyWrapperCommand ?? '',
   ].filter(Boolean));
 
   // Safety: avoid leaving Thread Atlas installed into multiple hooks.json locations.
   // We only clean up locations that appear to contain *only* Thread Atlas commands.
   try {
-    const activeHooksPath = hooksServiceUserPath ?? hooksTargets.primary;
+    const activeHooksPaths = [
+      hooksServiceUserPath ?? hooksTargets.primary,
+      ...(setupRecord.hookPaths ?? []),
+    ].filter(Boolean) as string[];
     await cleanupRedundantThreadAtlasInstalls({
-      activeHooksPath,
+      activeHooksPaths,
       candidateHooksPaths: Array.from(
         new Set([...hooksTargets.targets, ...extraHooksTargets]),
       ),
@@ -1703,10 +4576,13 @@ export async function activate(context: vscode.ExtensionContext) {
     treeDataProvider: treeProvider,
   });
 
+  // Match Goal Guardian: keep a single, always-visible status indicator on the left.
   const statusBarItem = vscode.window.createStatusBarItem(
     vscode.StatusBarAlignment.Left,
-    100,
+    10,
   );
+  statusBarItem.name = 'Thread Atlas';
+  statusBarItem.text = 'Thread Atlas';
   statusBarItem.show();
 
   function formatAge(seconds: number): string {
@@ -1725,7 +4601,9 @@ export async function activate(context: vscode.ExtensionContext) {
   }
 
   function getLatestEventTimestamp(): string | null {
-    const sessions = stateManager.getSessions();
+    const sessions = stateManager
+      .getSessions()
+      .filter((session) => !isSyntheticConversationId(session.conversationId));
     if (sessions.length > 0) {
       const latest = sessions
         .map((session) => session.lastEventAt)
@@ -1736,50 +4614,121 @@ export async function activate(context: vscode.ExtensionContext) {
     return null;
   }
 
-  async function computeSetupInfo(): Promise<SetupInfo> {
-    const runnerExists = await fs
-      .stat(runnerPath)
-      .then(() => true)
-      .catch(() => false);
-    if (!runnerExists) {
+	  async function computeSetupInfo(): Promise<SetupInfo> {
+	    // Always refresh Hooks Service context so Setup can explain when Cursor isn't emitting hook steps.
+	    await refreshHooksServiceInfo();
+	    const stepStats = hooksLogTail
+	      ? parseHooksLogHookStepRequests(hooksLogTail)
+	      : null;
+	    const hooksServiceActivity: SetupInfo['hooksServiceActivity'] = hooksLogPath
+	      ? {
+	          hooksLogPath,
+	          lastStep: stepStats?.lastStep ?? null,
+	          lastStepAt: stepStats?.lastStepAt ?? null,
+	          lastStepAgeSec: stepStats?.lastStepAgeSec ?? null,
+	          recentStepCount5m: stepStats?.recent5m ?? 0,
+	          totalStepCountTail: stepStats?.total ?? 0,
+	        }
+	      : { hooksLogPath: hooksLogPath ?? null };
+
+	    const runnerExists = await fs
+	      .stat(runnerPath)
+	      .then(() => true)
+	      .catch(() => false);
+	    if (!runnerExists) {
+	      return {
+	        state: 'ERROR',
+	        message: 'Runner missing in global storage',
+	        hooksServiceActivity,
+	      };
+	    }
+	    const lastError = setupRecord.lastError;
+
+    // Determine the active hooks.json paths Cursor is actually using (prefer Hooks Service info).
+    const activeHooksPaths = [
+      ...(hooksServiceUserPath ? [hooksServiceUserPath] : []),
+      ...hooksServiceProjectPaths,
+    ];
+    if (activeHooksPaths.length === 0) {
+      activeHooksPaths.push(hooksTargets.primary);
+    }
+    const activeConfigs = await Promise.all(
+      activeHooksPaths.map(async (hooksPath) => ({
+        path: hooksPath,
+        config: await readHooksConfig(hooksPath),
+      })),
+    );
+    const invalidConfig = activeConfigs.find(
+      (entry) => entry.config.error === 'invalid_json',
+    );
+    if (invalidConfig) {
       return {
         state: 'ERROR',
-        message: 'Runner missing in global storage',
-      };
-    }
-    const lastError = setupRecord.lastError;
-    await refreshHooksServiceInfo();
-
-    // Determine the active hooks.json path Cursor is actually using (prefer Hooks Service info).
-    const activeHooksPath = hooksServiceUserPath ?? hooksTargets.primary;
-    const activeConfig = await readHooksConfig(activeHooksPath);
-    if (activeConfig.error === 'invalid_json') {
-      return {
-        state: 'ERROR',
-        message: `hooks.json invalid at ${activeHooksPath}`,
+        message: `hooks.json invalid at ${invalidConfig.path}`,
+        hooksServiceActivity,
       };
     }
 
-    const isWindowsHooksPath =
-      activeHooksPath.includes('/AppData/Roaming/Cursor/User/') ||
-      activeHooksPath.includes('/mnt/c/Users/');
-    const expectedCommand =
-      windowsHookService || isWindowsHooksPath ? wslRunnerCommand : runnerCommand;
-    const installed =
-      Boolean(activeConfig.raw) &&
-      HOOK_EVENTS.every((eventName) =>
-        extractCommands(activeConfig.hooksRoot[eventName]).includes(expectedCommand),
-      );
+    // Cursor may execute only the first hook in an array in some builds.
+    // Treat tracking as enabled only when Thread Atlas is the first hook for each event.
+    const expectedCommand = windowsHookService ? wslRunnerCommand : runnerCommand;
+    const installed = activeConfigs.some(({ config }) => {
+      if (!config.raw) {
+        return false;
+      }
+      return REQUIRED_HOOK_EVENTS.every((eventName) => {
+        const commands = extractCommands(config.hooksRoot[eventName]);
+        if (commands.length === 0) {
+          return false;
+        }
+        const first = commands[0];
+
+        // Prefer exact match against the expected command for this environment.
+        if (first === expectedCommand) {
+          return true;
+        }
+
+        // Some installs may have legacy quoting. Cursor may run hooks without a shell,
+        // so we avoid writing quoted commands, but we accept them here and offer repair.
+        const normalizedFirst = stripSurroundingQuotes(first);
+        const normalizedExpected = stripSurroundingQuotes(expectedCommand);
+        if (normalizedFirst === normalizedExpected) {
+          return true;
+        }
+
+        // In WSL + Windows-hosted hooks service, a direct Linux path can't execute on Windows.
+        // Require a wsl.exe wrapper so we don't show a false "Ready".
+        if (expectedCommand === wslRunnerCommand) {
+          const lower = normalizedFirst.toLowerCase();
+          return lower.includes('thread-atlas-hook') && lower.includes('wsl.exe');
+        }
+
+        // Non-WSL: any Thread Atlas runner as the first hook is acceptable.
+        return isThreadAtlasCommand(normalizedFirst);
+      });
+    });
     if (!installed) {
-      return { state: 'NOT_ENABLED', message: 'Setup required' };
+      return {
+        state: 'NOT_ENABLED',
+        message: 'Setup required',
+        hooksServiceActivity,
+      };
     }
 
     const sessionLast = getLatestEventTimestamp();
     const lastEventRecord = await readLastEventRecord(
       context.globalStorageUri.fsPath,
     );
+    const lastAgentEventRecord = await readLastAgentEventRecord(
+      context.globalStorageUri.fsPath,
+    );
+    const lastEventRecordIsUsable =
+      Boolean(lastEventRecord?.ts) &&
+      lastEventRecord?.hook_event_name !== 'self_check' &&
+      !isSyntheticConversationId(lastEventRecord?.conversation_id);
+    const lastAgentEventAt = lastAgentEventRecord?.ts ?? null;
     let lastEventAt = sessionLast;
-    if (lastEventRecord?.ts) {
+    if (lastEventRecordIsUsable && lastEventRecord?.ts) {
       if (!lastEventAt) {
         lastEventAt = lastEventRecord.ts;
       } else {
@@ -1793,6 +4742,7 @@ export async function activate(context: vscode.ExtensionContext) {
     if (!lastEventAt) {
       const events = await readAllEvents(context.globalStorageUri.fsPath);
       lastEventAt = events
+        .filter((event) => !isSyntheticConversationId(event.conversation_id))
         .map((event) => event.ts)
         .filter((ts): ts is string => Boolean(ts))
         .sort()
@@ -1802,7 +4752,19 @@ export async function activate(context: vscode.ExtensionContext) {
     const lastEventAgeSec = Number.isFinite(lastEventMs)
       ? (Date.now() - lastEventMs) / 1000
       : null;
-    const liveCapture = lastEventAgeSec !== null && lastEventAgeSec <= 5;
+    const lastAgentEventMs = lastAgentEventAt ? Date.parse(lastAgentEventAt) : Number.NaN;
+    const lastAgentEventAgeSec = Number.isFinite(lastAgentEventMs)
+      ? (Date.now() - lastAgentEventMs) / 1000
+      : null;
+    const agentCaptureSeen = Boolean(lastAgentEventAt);
+    const { lastHookExecAt, lastHookExecAgeSec } = await readHookExecActivity(
+      context.globalStorageUri.fsPath,
+    );
+    // Mark "Live" for a short window so users see immediate feedback after an event.
+    // The UI refresh runs every 5s, so this aligns with the "updates within 5s" goal.
+    const liveCapture =
+      (lastEventAgeSec !== null && lastEventAgeSec <= 5) ||
+      (lastHookExecAgeSec !== null && lastHookExecAgeSec <= 5);
     if (setupRecord.restartRequired) {
       if (lastEventAt) {
         setupRecord.restartRequired = false;
@@ -1813,20 +4775,27 @@ export async function activate(context: vscode.ExtensionContext) {
           message: 'Restart required to finish setup',
           lastEventAt,
           lastEventAgeSec,
+          lastAgentEventAt,
+          lastAgentEventAgeSec,
+          agentCaptureSeen,
+          lastHookExecAt,
+          lastHookExecAgeSec,
           liveCapture,
+          hooksServiceActivity,
         };
-      }
-    }
+	      }
+	    }
 
-    if (hooksLogPath) {
-      const gateMessage = detectHooksGateDisabled(hooksLogTail);
-      if (gateMessage) {
-        return {
-          state: 'ERROR',
-          message: `${gateMessage} (see Hooks log)`,
-        };
-      }
-    }
+	    if (hooksLogPath) {
+	      const gateMessage = detectHooksGateDisabled(hooksLogTail);
+	      if (gateMessage) {
+	        return {
+	          state: 'ERROR',
+	          message: `${gateMessage} (see Hooks log)`,
+	          hooksServiceActivity,
+	        };
+	      }
+	    }
 
     if (!lastEventAt) {
       if (lastError) {
@@ -1837,9 +4806,15 @@ export async function activate(context: vscode.ExtensionContext) {
         message: 'Waiting for first session',
         lastEventAt,
         lastEventAgeSec,
+        lastAgentEventAt,
+        lastAgentEventAgeSec,
+        agentCaptureSeen,
+        lastHookExecAt,
+        lastHookExecAgeSec,
         liveCapture,
+        hooksServiceActivity,
       };
-    }
+	    }
 
     if (lastError) {
       setupRecord.lastError = undefined;
@@ -1855,31 +4830,63 @@ export async function activate(context: vscode.ExtensionContext) {
         : `Ready${readyAge ? ` (${readyAge} ago)` : ''}`,
       lastEventAt,
       lastEventAgeSec,
+      lastAgentEventAt,
+      lastAgentEventAgeSec,
+      agentCaptureSeen,
+      lastHookExecAt,
+      lastHookExecAgeSec,
       liveCapture,
+      hooksServiceActivity,
     };
-  }
+	  }
 
   function applyStatusBarStyle(info: SetupInfo) {
-    // Cursor appears to strip codicon markup and some non-ASCII glyphs from status bar
-    // text in some builds, so we rely on plain ASCII + theme colors.
     statusBarItem.backgroundColor = undefined;
     statusBarItem.color = undefined;
 
+    const buildStatusText = (icon: string, label: string) =>
+      `${icon} Thread Atlas: ${label}`;
+    const liveAgeCandidate =
+      info.liveCapture &&
+      typeof info.lastEventAgeSec === 'number' &&
+      info.lastEventAgeSec <= 5
+        ? info.lastEventAgeSec
+        : info.liveCapture
+          ? info.lastHookExecAgeSec
+          : info.lastEventAgeSec;
     const ageLabel =
-      typeof info.lastEventAgeSec === 'number' ? formatAge(info.lastEventAgeSec) : null;
+      typeof liveAgeCandidate === 'number' ? formatAge(liveAgeCandidate) : null;
     const ageSuffix = ageLabel ? ` (${ageLabel} ago)` : '';
+
+    if (
+      info.liveCapture &&
+      (info.state === 'READY' || info.state === 'WAITING_FOR_FIRST_EVENT')
+    ) {
+      statusBarItem.text = buildStatusText('$(record)', 'Live');
+      statusBarItem.color = new vscode.ThemeColor(
+        'statusBarItem.prominentForeground',
+      );
+      statusBarItem.backgroundColor = new vscode.ThemeColor(
+        'statusBarItem.prominentBackground',
+      );
+      statusBarItem.tooltip = info.lastEventAt
+        ? `Live capture${ageSuffix}.\nLast event: ${info.lastEventAt}`
+        : 'Live capture.';
+      return;
+    }
 
     switch (info.state) {
       case 'NOT_ENABLED': {
-        statusBarItem.text = `[TA] Setup`;
+        statusBarItem.text = buildStatusText('$(warning)', 'Setup');
         statusBarItem.color = new vscode.ThemeColor(
           'statusBarItem.warningForeground',
         );
-        statusBarItem.tooltip = 'Thread Atlas is not enabled. Click to open setup.';
+        statusBarItem.tooltip =
+          'Thread Atlas is not enabled. Click to finish setup.';
         break;
       }
       case 'NEED_RESTART': {
-        statusBarItem.text = `[TA] Restart`;
+        statusBarItem.text = buildStatusText('$(debug-restart)', 'Restart');
         statusBarItem.color = new vscode.ThemeColor(
           'statusBarItem.warningForeground',
         );
@@ -1888,17 +4895,17 @@ export async function activate(context: vscode.ExtensionContext) {
         break;
       }
       case 'WAITING_FOR_FIRST_EVENT': {
-        statusBarItem.text = `[TA] Waiting`;
+        statusBarItem.text = buildStatusText('$(sync~spin)', 'Waiting');
         statusBarItem.color = new vscode.ThemeColor('statusBarItem.prominentForeground');
         statusBarItem.backgroundColor = new vscode.ThemeColor(
           'statusBarItem.prominentBackground',
         );
         statusBarItem.tooltip =
-          'Hooks enabled. Send a prompt in Cursor Agent to capture the first session.';
+          'Hooks enabled. Send a prompt, run a terminal command, or save a file to capture the first session.';
         break;
       }
       case 'ERROR': {
-        statusBarItem.text = `[TA] Error`;
+        statusBarItem.text = buildStatusText('$(error)', 'Error');
         statusBarItem.color = new vscode.ThemeColor('statusBarItem.errorForeground');
         statusBarItem.backgroundColor = new vscode.ThemeColor(
           'statusBarItem.errorBackground',
@@ -1910,23 +4917,10 @@ export async function activate(context: vscode.ExtensionContext) {
       }
       case 'READY':
       default: {
-        if (info.liveCapture) {
-          statusBarItem.text = `[TA] LIVE${ageSuffix}`;
-          statusBarItem.color = new vscode.ThemeColor(
-            'statusBarItem.prominentForeground',
-          );
-          statusBarItem.backgroundColor = new vscode.ThemeColor(
-            'statusBarItem.prominentBackground',
-          );
-          statusBarItem.tooltip = info.lastEventAt
-            ? `Live capture${ageSuffix}.\nLast event: ${info.lastEventAt}`
-            : 'Live capture.';
-        } else {
-          statusBarItem.text = `[TA] Ready${ageSuffix}`;
-          statusBarItem.tooltip = info.lastEventAt
-            ? `Capturing${ageSuffix}.\nLast event: ${info.lastEventAt}`
-            : 'Thread Atlas is ready.';
-        }
+        statusBarItem.text = buildStatusText('$(check)', 'Ready');
+        statusBarItem.tooltip = info.lastEventAt
+          ? `Capturing${ageSuffix}.\nLast event: ${info.lastEventAt}`
+          : 'Thread Atlas is ready.';
         break;
       }
     }
@@ -1938,7 +4932,11 @@ export async function activate(context: vscode.ExtensionContext) {
     applyStatusBarStyle(info);
     statusBarItem.command =
       info.state === 'NEED_RESTART' ? 'threadAtlas.restartCursor' : 'threadAtlas.openThreads';
+    statusBarItem.show();
   }
+
+  // Ensure the status bar is populated immediately on activation.
+  refreshStatus().catch(() => undefined);
 
   const configListener = vscode.workspace.onDidChangeConfiguration((event) => {
     if (event.affectsConfiguration('threadAtlas.threading.mode')) {
@@ -1982,6 +4980,85 @@ export async function activate(context: vscode.ExtensionContext) {
   } catch {
     // ignore watcher failures
   }
+
+  // Hook runner activity log can signal live capture even when event parsing is delayed.
+  try {
+    const hookExecLogPath = path.join(
+      context.globalStorageUri.fsPath,
+      'hook-exec.log',
+    );
+    fsWatchFile(hookExecLogPath, { interval: 2000 }, () => {
+      refreshStatus().catch(() => undefined);
+    });
+    context.subscriptions.push({
+      dispose: () => fsUnwatchFile(hookExecLogPath),
+    });
+  } catch {
+    // ignore watcher failures
+  }
+
+  // Extra safety: fs.watch can be flaky across some Cursor/WSL setups.
+  // fs.watchFile uses polling and is reliable for "did the file change?" signals.
+  try {
+    const lastEventPath = path.join(
+      context.globalStorageUri.fsPath,
+      'state',
+      'last-event.json',
+    );
+    fsWatchFile(
+      lastEventPath,
+      { interval: 1000 },
+      (_curr: any, _prev: any) => {
+        refreshState().catch(() => undefined);
+      },
+    );
+    context.subscriptions.push({
+      dispose: () => {
+        try {
+          fsUnwatchFile(lastEventPath);
+        } catch {
+          // ignore
+        }
+      },
+    });
+  } catch {
+    // ignore watcher failures
+  }
+
+  const passiveCapture = startPassiveSignalCapture(
+    context,
+    context.globalStorageUri.fsPath,
+    () => {
+      refreshState().catch(() => undefined);
+    },
+  );
+  context.subscriptions.push(passiveCapture);
+
+  const hooksWatchdog = startHooksWatchdog(context, {
+    dataDir: context.globalStorageUri.fsPath,
+    getHooksTargets: async () => resolveHooksTargets(),
+    getExtraTargets: () => extraHooksTargets,
+    getServiceTargets: () => [
+      ...(hooksServiceUserPath ? [hooksServiceUserPath] : []),
+      ...hooksServiceProjectPaths,
+    ],
+    getExpectedCommand: () =>
+      windowsHookService ? wslRunnerCommand : runnerCommand,
+    legacyCommands: [
+      legacyRunnerCommand,
+      legacyWslRunnerCommand,
+      legacyWslRunnerCommandNoCd,
+      legacyWslRunnerCommandCmd,
+      legacyWrapperCommand ?? '',
+    ].filter(Boolean),
+    refreshHooksServiceInfo,
+    outputChannel,
+    onRepaired: async () => {
+      await refreshStatus();
+      treeProvider.refresh();
+    },
+  });
+  context.subscriptions.push(hooksWatchdog);
 
   async function pickThread(options?: {
     includeCreate?: boolean;
@@ -2066,54 +5143,94 @@ export async function activate(context: vscode.ExtensionContext) {
         hooksTargets = await resolveHooksTargets();
         hooksPath = hooksTargets.primary;
         await refreshHooksServiceInfo();
-        const activeHooksPath = hooksServiceUserPath ?? hooksTargets.primary;
-        const existingConfig = await readHooksConfig(activeHooksPath);
-        if (existingConfig.error === 'invalid_json') {
-          const choice = await vscode.window.showWarningMessage(
-            `Thread Atlas: hooks.json invalid at ${activeHooksPath}. Backup & replace?`,
-            'Backup & Replace',
-            'Cancel',
-          );
-          if (choice !== 'Backup & Replace') {
-            return;
+        const workspaceTargets = getWorkspaceHooksPaths();
+        const serviceTargets = [
+          ...(hooksServiceUserPath ? [hooksServiceUserPath] : []),
+          ...hooksServiceProjectPaths,
+        ];
+        const installTargets = Array.from(
+          new Set([
+            hooksTargets.primary,
+            ...workspaceTargets,
+            ...serviceTargets,
+            ...extraHooksTargets,
+          ]),
+        );
+        const installedPaths: string[] = [];
+        const invalidPaths: string[] = [];
+        const legacyCommands = [
+          legacyRunnerCommand,
+          legacyWslRunnerCommand,
+          legacyWslRunnerCommandNoCd,
+          legacyWslRunnerCommandCmd,
+          legacyWrapperCommand ?? '',
+        ].filter(Boolean);
+
+        const isWindowsTarget = (target: string) =>
+          extraHooksTargets.includes(target) ||
+          target.toLowerCase().includes('/mnt/c/users');
+        const isServiceTarget = (target: string) =>
+          serviceTargets.includes(target);
+
+        for (const target of installTargets) {
+          const existingConfig = await readHooksConfig(target);
+          if (existingConfig.error === 'invalid_json') {
+            const choice = await vscode.window.showWarningMessage(
+              `Thread Atlas: hooks.json invalid at ${target}. Backup & replace?`,
+              'Backup & Replace',
+              'Skip',
+            );
+            if (choice !== 'Backup & Replace') {
+              invalidPaths.push(target);
+              continue;
+            }
+            await backupHooksFile(target);
           }
-          await backupHooksFile(activeHooksPath);
+
+          const expectedCommand = isServiceTarget(target)
+            ? windowsHookService
+              ? wslRunnerCommand
+              : runnerCommand
+            : isWindowsTarget(target)
+              ? wslRunnerCommand
+              : runnerCommand;
+
+          await installHooks({
+            hooksPath: target,
+            dataDir: context.globalStorageUri.fsPath,
+            runnerCommand: expectedCommand,
+            ignoreCommands: legacyCommands,
+          });
+          installedPaths.push(target);
         }
 
-        const isWindowsHooksPath =
-          activeHooksPath.includes('/AppData/Roaming/Cursor/User/') ||
-          activeHooksPath.includes('/mnt/c/Users/');
-        const expectedCommand =
-          windowsHookService || isWindowsHooksPath ? wslRunnerCommand : runnerCommand;
-
-        await installHooks({
-          hooksPath: activeHooksPath,
-          dataDir: context.globalStorageUri.fsPath,
-          runnerCommand: expectedCommand,
-          ignoreCommands: [
-            legacyRunnerCommand,
-            legacyWslRunnerCommand,
-            legacyWrapperCommand ?? '',
-          ].filter(Boolean),
-        });
+        if (installedPaths.length === 0) {
+          throw new Error('No hooks.json targets were updated.');
+        }
 
         const cleaned = await cleanupRedundantThreadAtlasInstalls({
-          activeHooksPath,
-          candidateHooksPaths: hooksTargets.targets,
+          activeHooksPaths: installedPaths,
+          candidateHooksPaths: Array.from(
+            new Set([...hooksTargets.targets, ...extraHooksTargets]),
+          ),
         });
 
         setupRecord.restartRequired = true;
         setupRecord.lastInstallAt = new Date().toISOString();
         setupRecord.installActivationId = activationId;
         setupRecord.lastError = undefined;
-        setupRecord.hookPaths = [activeHooksPath];
+        setupRecord.hookPaths = installedPaths;
         await writeSetupRecord(context.globalStorageUri.fsPath, setupRecord);
         await refreshStatus();
         treeProvider.refresh();
+        const warningSuffix =
+          invalidPaths.length > 0
+            ? ` Skipped ${invalidPaths.length} invalid hooks.json file(s).`
+            : '';
         vscode.window.showInformationMessage(
           cleaned.length > 0
-            ? `Thread Atlas enabled. Cleaned up old installs in ${cleaned.length} location(s). Restart Cursor to activate.`
-            : 'Thread Atlas enabled. Restart Cursor to activate.',
+            ? `Thread Atlas enabled. Cleaned up old installs in ${cleaned.length} location(s). Restart Cursor to activate.${warningSuffix}`
+            : `Thread Atlas enabled. Restart Cursor to activate.${warningSuffix}`,
         );
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -2130,25 +5247,50 @@ export async function activate(context: vscode.ExtensionContext) {
       try {
         await refreshHooksServiceInfo();
         hooksTargets = await resolveHooksTargets();
-        const activeHooksPath =
-          (setupRecord.hookPaths && setupRecord.hookPaths[0]) ??
-          hooksServiceUserPath ??
-          hooksTargets.primary;
-        const isWindowsHooksPath =
-          activeHooksPath.includes('/AppData/Roaming/Cursor/User/') ||
-          activeHooksPath.includes('/mnt/c/Users/');
-        const expectedCommand =
-          windowsHookService || isWindowsHooksPath ? wslRunnerCommand : runnerCommand;
-        await uninstallHooks({
-          hooksPath: activeHooksPath,
-          dataDir: context.globalStorageUri.fsPath,
-          runnerCommand: expectedCommand,
-        });
+        const workspaceTargets = getWorkspaceHooksPaths();
+        const serviceTargets = [
+          ...(hooksServiceUserPath ? [hooksServiceUserPath] : []),
+          ...hooksServiceProjectPaths,
+        ];
+        const uninstallTargets = Array.from(
+          new Set([
+            ...(setupRecord.hookPaths ?? []),
+            hooksTargets.primary,
+            ...workspaceTargets,
+            ...serviceTargets,
+            ...extraHooksTargets,
+          ]),
+        );
+
+        const isWindowsTarget = (target: string) =>
+          extraHooksTargets.includes(target) ||
+          target.toLowerCase().includes('/mnt/c/users');
+        const isServiceTarget = (target: string) =>
+          serviceTargets.includes(target);
+
+        for (const target of uninstallTargets) {
+          const expectedCommand = isServiceTarget(target)
+            ? windowsHookService
+              ? wslRunnerCommand
+              : runnerCommand
+            : isWindowsTarget(target)
+              ? wslRunnerCommand
+              : runnerCommand;
+          await uninstallHooks({
+            hooksPath: target,
+            dataDir: context.globalStorageUri.fsPath,
+            runnerCommand: expectedCommand,
+          });
+        }
+
         const cleaned = await cleanupRedundantThreadAtlasInstalls({
-          activeHooksPath,
-          candidateHooksPaths: hooksTargets.targets,
+          activeHooksPaths: [],
+          candidateHooksPaths: Array.from(
+            new Set([...hooksTargets.targets, ...extraHooksTargets]),
+          ),
         });
         setupRecord.restartRequired = false;
+        setupRecord.lastInstallAt = undefined;
         setupRecord.installActivationId = undefined;
         setupRecord.lastError = undefined;
         setupRecord.hookPaths = [];
@@ -2223,6 +5365,8 @@ export async function activate(context: vscode.ExtensionContext) {
             ignoreCommands: [
               legacyRunnerCommand,
               legacyWslRunnerCommand,
+              legacyWslRunnerCommandNoCd,
+              legacyWslRunnerCommandCmd,
               legacyWrapperCommand ?? '',
             ].filter(Boolean),
           });
@@ -2267,26 +5411,48 @@ export async function activate(context: vscode.ExtensionContext) {
       try {
         await refreshHooksServiceInfo();
         hooksTargets = await resolveHooksTargets();
-        const activeHooksPath =
-          (setupRecord.hookPaths && setupRecord.hookPaths[0]) ??
-          hooksServiceUserPath ??
-          hooksTargets.primary;
-        const isWindowsHooksPath =
-          activeHooksPath.includes('/AppData/Roaming/Cursor/User/') ||
-          activeHooksPath.includes('/mnt/c/Users/');
-        const expectedCommand =
-          windowsHookService || isWindowsHooksPath ? wslRunnerCommand : runnerCommand;
-        await uninstallHooks({
-          hooksPath: activeHooksPath,
-          dataDir: context.globalStorageUri.fsPath,
-          runnerCommand: expectedCommand,
-        });
+        const workspaceTargets = getWorkspaceHooksPaths();
+        const serviceTargets = [
+          ...(hooksServiceUserPath ? [hooksServiceUserPath] : []),
+          ...hooksServiceProjectPaths,
+        ];
+        const uninstallTargets = Array.from(
+          new Set([
+            ...(setupRecord.hookPaths ?? []),
+            hooksTargets.primary,
+            ...workspaceTargets,
+            ...serviceTargets,
+            ...extraHooksTargets,
+          ]),
+        );
+        const isWindowsTarget = (target: string) =>
+          extraHooksTargets.includes(target) ||
+          target.toLowerCase().includes('/mnt/c/users');
+        const isServiceTarget = (target: string) =>
+          serviceTargets.includes(target);
+        for (const target of uninstallTargets) {
+          const expectedCommand = isServiceTarget(target)
+            ? windowsHookService
+              ? wslRunnerCommand
+              : runnerCommand
+            : isWindowsTarget(target)
+              ? wslRunnerCommand
+              : runnerCommand;
+          await uninstallHooks({
+            hooksPath: target,
+            dataDir: context.globalStorageUri.fsPath,
+            runnerCommand: expectedCommand,
+          });
+        }
         await cleanupRedundantThreadAtlasInstalls({
-          activeHooksPath,
-          candidateHooksPaths: hooksTargets.targets,
+          activeHooksPaths: [],
+          candidateHooksPaths: Array.from(
+            new Set([...hooksTargets.targets, ...extraHooksTargets]),
+          ),
         });
         await deleteStorageContents(context.globalStorageUri);
         setupRecord.restartRequired = false;
+        setupRecord.lastInstallAt = undefined;
         setupRecord.installActivationId = undefined;
         setupRecord.lastError = undefined;
         setupRecord.hookPaths = [];
@@ -2793,6 +5959,17 @@ export async function activate(context: vscode.ExtensionContext) {
         .get<boolean>('install.autoPurgeOldVersions', true);
       const legacyRunner = legacyRunnerCommand;
       const legacyWslRunner = legacyWslRunnerCommand;
+      const aiServiceStorage = await getAiServiceStorage(
+        context.extensionPath,
+        context.globalStorageUri.fsPath,
+        true,
+      );
+      const aiServiceData = aiServiceStorage
+        ? await readAiServiceData(aiServiceStorage.dbPath, context.extensionPath)
+        : null;
+      const aiServiceState = await readAiServiceState(
+        context.globalStorageUri.fsPath,
+      );
 
       const lines = [
         'Thread Atlas Diagnostic Report',
@@ -2842,6 +6019,16 @@ export async function activate(context: vscode.ExtensionContext) {
             ? redactString(hookExecLogTail, replacements, redactionSettings)
             : 'n/a'
         }`,
+        `aiService storage: ${aiServiceStorage?.dbPath ?? 'n/a'}`,
+        `aiService source: ${aiServiceStorage?.source ?? 'n/a'}`,
+        `aiService workspaceId: ${aiServiceStorage?.workspaceId ?? 'n/a'}`,
+        `aiService prompt count: ${
+          aiServiceData ? aiServiceData.prompts.length : 'n/a'
+        }`,
+        `aiService generation count: ${
+          aiServiceData ? aiServiceData.generations.length : 'n/a'
+        }`,
+        `aiService last capture: ${aiServiceState?.lastCaptureAt ?? 'n/a'}`,
         `Legacy runner command: ${legacyRunner}`,
         `Legacy WSL runner command: ${legacyWslRunner}`,
         `THREAD_ATLAS_DATA_DIR: ${process.env.THREAD_ATLAS_DATA_DIR ?? 'unset'}`,
@@ -2925,19 +6112,286 @@ export async function activate(context: vscode.ExtensionContext) {
     },
   );
 
-  const openHooksLogCommand = vscode.commands.registerCommand(
-    'threadAtlas.openHooksLog',
+	  const openHooksLogCommand = vscode.commands.registerCommand(
+	    'threadAtlas.openHooksLog',
+	    async () => {
+	      const hooksLogRoots = await getHooksLogRoots(extraHooksTargets);
+	      const hooksLogPath = await findLatestHooksLogPath(hooksLogRoots);
+	      if (!hooksLogPath) {
+	        vscode.window.showWarningMessage('Thread Atlas: No hooks log found.');
+	        return;
+	      }
+	      const doc = await vscode.workspace.openTextDocument(
+	        vscode.Uri.file(hooksLogPath),
+	      );
+	      await vscode.window.showTextDocument(doc, { preview: false });
+	    },
+	  );
+
+	  const showHooksServiceActivityCommand = vscode.commands.registerCommand(
+	    'threadAtlas.showHooksServiceActivity',
+	    async () => {
+	      await refreshHooksServiceInfo();
+	      const dataDir = context.globalStorageUri.fsPath;
+	      const hookExecLogPath = path.join(dataDir, 'hook-exec.log');
+	      const hookExecLogTail = await readFileTail(hookExecLogPath, 64_000).catch(
+	        () => '',
+	      );
+	      const hookExecStats = hookExecLogTail
+	        ? parseHookExecLogStats(hookExecLogTail)
+	        : { total: 0, recent5m: 0, lastExecAt: null, lastExecAgeSec: null };
+	      const lastEvent = await readLastEventRecord(dataDir);
+	      const lastSelfCheck = await readLastSelfCheckRecord(dataDir);
+
+	      const activeHooksPath = hooksServiceUserPath ?? hooksTargets.primary;
+	      const activeConfig = await readHooksConfig(activeHooksPath);
+
+	      outputChannel.clear();
+	      outputChannel.appendLine('Thread Atlas: Hook Runner Activity');
+	      outputChannel.appendLine(`Active hooks.json: ${activeHooksPath}`);
+	      outputChannel.appendLine(`Hooks log: ${hooksLogPath ?? 'n/a'}`);
+	      outputChannel.appendLine('');
+
+	      outputChannel.appendLine(`Hook exec log: ${hookExecLogPath}`);
+	      outputChannel.appendLine(
+	        `Hook execs (tail): ${hookExecStats.total}, last 5m: ${hookExecStats.recent5m}`,
+	      );
+	      outputChannel.appendLine(
+	        `Last hook exec: ${
+	          hookExecStats.lastExecAt ?? 'n/a'
+	        } (${hookExecStats.lastExecAgeSec ? formatAge(hookExecStats.lastExecAgeSec) : 'n/a'} ago)`,
+	      );
+	      outputChannel.appendLine('');
+
+	      outputChannel.appendLine(
+	        `Last captured event: ${
+	          lastEvent?.ts ?? 'n/a'
+	        } (${lastEvent?.hook_event_name ?? 'n/a'}, ${lastEvent?.conversation_id ?? 'n/a'})`,
+	      );
+	      outputChannel.appendLine(
+	        `Last self-check: ${
+	          lastSelfCheck?.ts ?? 'n/a'
+	        } (${lastSelfCheck?.hook_event_name ?? 'n/a'}, ${lastSelfCheck?.conversation_id ?? 'n/a'})`,
+	      );
+	      outputChannel.appendLine('');
+
+	      outputChannel.appendLine('First hook command per event (active hooks.json):');
+	      for (const eventName of HOOK_EVENTS) {
+	        const first = extractCommands(activeConfig.hooksRoot[eventName])[0];
+	        outputChannel.appendLine(
+	          `- ${eventName}: ${first ? first.slice(0, 200) : '(missing)'}`,
+	        );
+	      }
+	      outputChannel.appendLine('');
+
+	      outputChannel.appendLine('--- hook-exec.log tail ---');
+	      outputChannel.appendLine(hookExecLogTail.trim().length ? hookExecLogTail.trim() : '(empty)');
+	      outputChannel.appendLine('');
+
+	      if (hooksLogPath) {
+	        const lines = hooksLogTail
+	          .split(/\r?\n/)
+	          .filter((l) => l.trim().length > 0);
+	        const tailLines = lines.slice(-80).join('\n');
+	        outputChannel.appendLine('--- cursor.hooks.log tail ---');
+	        outputChannel.appendLine(tailLines || '(empty)');
+	      }
+
+	      outputChannel.show(true);
+	    },
+	  );
+
+  const promptCaptureProbeCommand = vscode.commands.registerCommand(
+    'threadAtlas.promptCaptureProbe',
     async () => {
-      const hooksLogRoots = await getHooksLogRoots(extraHooksTargets);
-      const hooksLogPath = await findLatestHooksLogPath(hooksLogRoots);
-      if (!hooksLogPath) {
-        vscode.window.showWarningMessage('Thread Atlas: No hooks log found.');
-        return;
+      try {
+        await refreshHooksServiceInfo();
+        const choice = await vscode.window.showQuickPick(
+          [
+            {
+              label: 'Probe: full capture sweep (all)',
+              description: 'Runs hook + storage probes together (single prompt)',
+              event: 'full' as const,
+            },
+            {
+              label: 'Probe: beforeSubmitPrompt',
+              description: 'Tests prompt submit hooks',
+              event: 'beforeSubmitPrompt' as const,
+            },
+            {
+              label: 'Probe: afterAgentResponse',
+              description: 'Tests agent response hooks',
+              event: 'afterAgentResponse' as const,
+            },
+            {
+              label: 'Probe: hook exec log',
+              description: 'Detects any hook execution during prompt',
+              event: 'hookExec' as const,
+            },
+            {
+              label: 'Probe: aiService storage',
+              description: 'Tests chat storage (aiService.prompts/generations)',
+              event: 'aiService' as const,
+            },
+            {
+              label: 'Probe: workspace storage (all keys)',
+              description: 'Scans workspaceStorage key changes during prompt',
+              event: 'workspaceStorage' as const,
+            },
+            {
+              label: 'Probe: global storage',
+              description: 'Scans globalStorage DBs for aiService/chat keys',
+              event: 'globalStorage' as const,
+            },
+            {
+              label: 'Probe: extension host logs',
+              description: 'Scans extension host output logs for changes',
+              event: 'exthost' as const,
+            },
+            {
+              label: 'Probe: appdata activity',
+              description: 'Scans AppData Cursor files for changes',
+              event: 'appdata' as const,
+            },
+            {
+              label: 'Probe: logs',
+              description: 'Scans Cursor logs for changes during prompt',
+              event: 'logs' as const,
+            },
+          ],
+          { placeHolder: 'Select hook to probe (10s window)' },
+        );
+        if (!choice) {
+          return;
+        }
+        const timeoutMs = choice.event === 'full' ? 12000 : 10000;
+        vscode.window.showInformationMessage(
+          `Probe started for ${choice.event}. Send a prompt within ${Math.round(
+            timeoutMs / 1000,
+          )} seconds.`,
+        );
+        if (choice.event === 'full') {
+          const logPath = await runFullCaptureProbe(
+            context,
+            context.globalStorageUri.fsPath,
+            timeoutMs,
+          );
+          const message = `Full capture probe complete.`;
+          outputChannel.appendLine(message);
+          outputChannel.appendLine(`Full capture probe: ${logPath}`);
+          outputChannel.show(true);
+          vscode.window.showInformationMessage(message);
+          return;
+        }
+        if (choice.event === 'aiService') {
+          const result = await runAiServiceProbe(
+            context,
+            context.globalStorageUri.fsPath,
+            timeoutMs,
+          );
+          const message = result.fired
+            ? 'Probe fired (aiService storage).'
+            : 'No aiService storage update within 10s.';
+          outputChannel.appendLine(message);
+          outputChannel.appendLine(`Probe log: ${result.logPath}`);
+          outputChannel.show(true);
+          vscode.window.showInformationMessage(message);
+          return;
+        }
+        if (choice.event === 'hookExec') {
+          const result = await runHookExecProbe(
+            context.globalStorageUri.fsPath,
+            timeoutMs,
+          );
+          const message = result.fired
+            ? 'Hook exec detected within window.'
+            : 'No hook exec within window.';
+          outputChannel.appendLine(message);
+          outputChannel.appendLine(`Hook exec probe: ${result.logPath}`);
+          outputChannel.show(true);
+          vscode.window.showInformationMessage(message);
+          return;
+        }
+        if (choice.event === 'logs') {
+          const logPath = await runLogProbe(
+            context.globalStorageUri.fsPath,
+            timeoutMs,
+          );
+          const message = `Log probe complete.`;
+          outputChannel.appendLine(message);
+          outputChannel.appendLine(`Log probe: ${logPath}`);
+          outputChannel.show(true);
+          vscode.window.showInformationMessage(message);
+          return;
+        }
+        if (choice.event === 'workspaceStorage') {
+          const logPath = await runWorkspaceStorageProbe(
+            context,
+            context.globalStorageUri.fsPath,
+            timeoutMs,
+          );
+          const message = `Workspace storage probe complete.`;
+          outputChannel.appendLine(message);
+          outputChannel.appendLine(`Workspace storage probe: ${logPath}`);
+          outputChannel.show(true);
+          vscode.window.showInformationMessage(message);
+          return;
+        }
+        if (choice.event === 'globalStorage') {
+          const logPath = await runGlobalStorageProbe(
+            context,
+            context.globalStorageUri.fsPath,
+            timeoutMs,
+          );
+          const message = `Global storage probe complete.`;
+          outputChannel.appendLine(message);
+          outputChannel.appendLine(`Global storage probe: ${logPath}`);
+          outputChannel.show(true);
+          vscode.window.showInformationMessage(message);
+          return;
+        }
+        if (choice.event === 'exthost') {
+          const logPath = await runExtensionHostProbe(
+            context.globalStorageUri.fsPath,
+            timeoutMs,
+          );
+          const message = `Extension host probe complete.`;
+          outputChannel.appendLine(message);
+          outputChannel.appendLine(`Extension host probe: ${logPath}`);
+          outputChannel.show(true);
+          vscode.window.showInformationMessage(message);
+          return;
+        }
+        if (choice.event === 'appdata') {
+          const logPath = await runAppDataActivityProbe(
+            context.globalStorageUri.fsPath,
+            timeoutMs,
+          );
+          const message = `AppData probe complete.`;
+          outputChannel.appendLine(message);
+          outputChannel.appendLine(`AppData probe: ${logPath}`);
+          outputChannel.show(true);
+          vscode.window.showInformationMessage(message);
+          return;
+        }
+        const result = await runPromptCaptureProbe(
+          context.globalStorageUri.fsPath,
+          choice.event,
+        );
+        const message = result.fired
+          ? `Probe fired (${choice.event}).`
+          : `No hook fired for ${choice.event} within 10s${
+              result.seenEvent ? ` (saw ${result.seenEvent})` : ''
+            }.`;
+        outputChannel.appendLine(message);
+        outputChannel.appendLine(`Probe log: ${result.logPath}`);
+        outputChannel.show(true);
+        vscode.window.showInformationMessage(message);
+      } catch (error) {
+        vscode.window.showErrorMessage(
+          `Probe failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
       }
-      const doc = await vscode.workspace.openTextDocument(
-        vscode.Uri.file(hooksLogPath),
-      );
-      await vscode.window.showTextDocument(doc, { preview: false });
     },
   );
 
@@ -3470,8 +6924,10 @@ export async function activate(context: vscode.ExtensionContext) {
     toggleModelLockCommand,
     resetLearnedModelCommand,
     diagnosticReportCommand,
-    openHooksLogCommand,
-    forceHookTestCommand,
+	    openHooksLogCommand,
+    showHooksServiceActivityCommand,
+    promptCaptureProbeCommand,
+	    forceHookTestCommand,
     verifySetupCommand,
     selfCheckCommand,
     openThreadDetailsCommand,

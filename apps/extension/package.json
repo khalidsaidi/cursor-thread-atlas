@@ -2,7 +2,7 @@
   "name": "cursor-thread-atlas",
   "displayName": "Cursor Thread Atlas",
   "description": "Threads across projects for Cursor",
-  "version": "0.0.17",
+  "version": "0.0.50",
   "publisher": "khalidsaidi",
   "repository": {
     "type": "git",
@@ -17,6 +17,7 @@
   ],
   "activationEvents": [
     "onStartupFinished",
+    "onView:threadAtlasView",
     "onCommand:threadAtlas.hello",
     "onCommand:threadAtlas.installHooks",
     "onCommand:threadAtlas.uninstallHooks",
@@ -207,6 +208,14 @@
         "title": "Thread Atlas: Open Hooks Log"
       },
       {
+        "command": "threadAtlas.showHooksServiceActivity",
+        "title": "Thread Atlas: Hooks Service Activity"
+      },
+      {
+        "command": "threadAtlas.promptCaptureProbe",
+        "title": "Thread Atlas: Prompt Capture Probe"
+      },
+      {
         "command": "threadAtlas.forceHookTest",
         "title": "Thread Atlas: Force Hook Test (Simulate Hooks)"
       },
@@ -220,6 +229,32 @@
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "threadAtlas.simulateHooks",
+          "when": "threadAtlas.devMode"
+        },
+        {
+          "command": "threadAtlas.selfCheck",
+          "when": "threadAtlas.devMode"
+        },
+        {
+          "command": "threadAtlas.forceHookTest",
+          "when": "threadAtlas.devMode"
+        },
+        {
+          "command": "threadAtlas.installDebugHooks",
+          "when": "threadAtlas.devMode"
+        },
+        {
+          "command": "threadAtlas.openHooksLog",
+          "when": "threadAtlas.devMode"
+        },
+        {
+          "command": "threadAtlas.showHooksServiceActivity",
+          "when": "threadAtlas.devMode"
+        }
+      ],
       "view/item/context": [
         {
           "command": "threadAtlas.openThreadDetails",
@@ -288,7 +323,10 @@
       "properties": {
         "threadAtlas.threading.mode": {
           "type": "string",
-          "enum": ["baseline", "learned"],
+          "enum": [
+            "baseline",
+            "learned"
+          ],
           "default": "baseline",
           "description": "Thread assignment mode. Learned requires a trained model."
         },
@@ -323,11 +361,11 @@
     "build": "pnpm run compile",
     "prepare:hook-runner": "pnpm -C ../../packages/hooks-runner run build && node scripts/copy-hook-runner.cjs",
     "build-info": "node scripts/write-build-info.cjs",
-    "compile": "pnpm run build-info && pnpm run prepare:hook-runner && pnpm run check-types && pnpm run lint && node esbuild.js",
+    "compile": "pnpm run build-info && pnpm run prepare:hook-runner && pnpm run check-types && pnpm run lint && node esbuild.js && node scripts/copy-sql-wasm.cjs",
     "watch": "npm-run-all -p watch:*",
     "watch:esbuild": "node esbuild.js --watch",
     "watch:tsc": "tsc --noEmit --watch --project tsconfig.json",
-    "package": "pnpm run build-info && pnpm run prepare:hook-runner && pnpm run check-types && pnpm run lint && node esbuild.js --production",
+    "package": "pnpm run build-info && pnpm run prepare:hook-runner && pnpm run check-types && pnpm run lint && node esbuild.js --production && node scripts/copy-sql-wasm.cjs",
     "package:vsix": "pnpm run package && node -e \"require('fs').mkdirSync('dist',{recursive:true})\" && pnpm dlx @vscode/vsce package --no-dependencies --out dist/cursor-thread-atlas.vsix && node -e \"console.log('VSIX: '+require('path').join(process.cwd(),'dist','cursor-thread-atlas.vsix'))\"",
     "compile-tests": "tsc -p . --outDir out",
     "watch-tests": "tsc -p . -w --outDir out",
@@ -339,16 +377,19 @@
     "test:unit": "vitest run"
   },
   "devDependencies": {
-    "@types/vscode": "^1.105.1",
     "@types/mocha": "^10.0.10",
     "@types/node": "22.x",
-    "typescript-eslint": "^8.52.0",
-    "eslint": "^9.39.2",
-    "esbuild": "^0.27.2",
-    "npm-run-all": "^4.1.5",
-    "typescript": "^5.9.3",
+    "@types/vscode": "^1.105.1",
     "@vscode/test-cli": "^0.0.12",
     "@vscode/test-electron": "^2.5.2",
+    "esbuild": "^0.27.2",
+    "eslint": "^9.39.2",
+    "npm-run-all": "^4.1.5",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.52.0",
     "vitest": "^2.1.9"
+  },
+  "dependencies": {
+    "sql.js": "^1.13.0"
   }
 }

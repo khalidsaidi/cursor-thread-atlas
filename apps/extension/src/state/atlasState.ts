@@ -203,10 +203,12 @@ async function readJsonFile<T>(filePath: string, fallback: T): Promise<T> {
     const raw = await fs.readFile(filePath, 'utf8');
     return JSON.parse(raw) as T;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
       return fallback;
     }
-    throw error;
+    // If a file exists but is empty/partial, treat as missing instead of crashing activation.
+    return fallback;
   }
 }
 
@@ -595,6 +597,27 @@ function buildThreadText(thread: Thread, sessionsById: Map<string, Session>) {
   return `${thread.title} ${thread.summary} ${recentSessionText}`.trim();
 }
 
+function inferSignalPrompt(event: NormalizedHookEvent): string | null {
+  if (event.command?.text) {
+    return `Shell: ${shorten(event.command.text.trim(), 220)}`;
+  }
+  if (event.tool) {
+    const input = event.tool_input?.text?.trim();
+    const suffix = input ? ` ${shorten(input, 140)}` : '';
+    return `Tool: ${event.tool}${suffix}`;
+  }
+  if (event.file_edit?.file_path) {
+    return `Edited ${event.file_edit.file_path}`;
+  }
+  if (event.file_read?.file_path) {
+    return `Opened ${event.file_read.file_path}`;
+  }
+  if (event.status && event.hook_event_name === 'stop') {
+    return `Stop: ${event.status}`;
+  }
+  return null;
+}
+
 async function getGitRemote(root: string): Promise<string | undefined> {
   try {
     const { stdout } = await execFileAsync('git', [
@@ -689,8 +712,17 @@ function buildSessionDrafts(events: NormalizedHookEvent[]): SessionDraft[] {
       if (event.response?.text) {
         current.responseTexts.push(event.response.text);
       }
+      if (!event.prompt?.text) {
+        const inferredPrompt = inferSignalPrompt(event);
+        if (inferredPrompt) {
+          current.promptTexts.push(inferredPrompt);
+        }
+      }
       if (event.file_edit?.file_path) {
         current.touchedFiles.add(event.file_edit.file_path);
+      }
+      if (event.file_read?.file_path) {
+        current.touchedFiles.add(event.file_read.file_path);
       }
       if (event.workspace_roots?.length) {
         for (const root of event.workspace_roots) {

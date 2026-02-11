@@ -25,6 +25,11 @@ export type NormalizedHookEvent = {
   loop_count?: number;
   prompt?: TextPreview;
   response?: TextPreview;
+  thought?: TextPreview;
+  command?: TextPreview;
+  tool?: string;
+  tool_input?: TextPreview;
+  file_read?: { file_path: string };
   file_edit?: FileEditSummary;
 };
 
@@ -43,6 +48,21 @@ export function summarizeHookEvent(event: NormalizedHookEvent): string {
     return `Response (${event.response.length} chars): ${shorten(
       event.response.text,
     )}`;
+  }
+  if (event.thought) {
+    return `Thought (${event.thought.length} chars): ${shorten(event.thought.text)}`;
+  }
+  if (event.command) {
+    return `Shell: ${shorten(event.command.text)}`;
+  }
+  if (event.tool) {
+    const suffix = event.tool_input
+      ? ` (${event.tool_input.length} chars)`
+      : '';
+    return `MCP: ${event.tool}${suffix}`;
+  }
+  if (event.file_read) {
+    return `Read: ${event.file_read.file_path}`;
   }
   if (event.file_edit) {
     const editsCount = event.file_edit.edits_count ?? 0;

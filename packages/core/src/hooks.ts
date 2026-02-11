@@ -3,6 +3,9 @@ import { z } from 'zod';
 const HookEventBaseSchema = z.object({
   hook_event_name: z.string(),
   conversation_id: z.string(),
+  // Internal events are emitted by Thread Atlas itself (self-checks, diagnostics).
+  // These should not be treated as user sessions/threads.
+  internal_event: z.boolean().optional(),
   generation_id: z.string().optional(),
   model: z.string().optional(),
   cursor_version: z.string().optional(),
@@ -27,6 +30,43 @@ const AfterFileEditSchema = HookEventBaseSchema.extend({
   edits: z.unknown().optional(),
 });
 
+const BeforeShellExecutionSchema = HookEventBaseSchema.extend({
+  hook_event_name: z.literal('beforeShellExecution'),
+  command: z.string().optional(),
+});
+
+const BeforeMCPExecutionSchema = HookEventBaseSchema.extend({
+  hook_event_name: z.literal('beforeMCPExecution'),
+  tool: z.string().optional(),
+  arguments: z.unknown().optional(),
+  input: z.unknown().optional(),
+  tool_input: z.unknown().optional(),
+});
+
+const BeforeReadFileSchema = HookEventBaseSchema.extend({
+  hook_event_name: z.literal('beforeReadFile'),
+  path: z.string().optional(),
+  file_path: z.string().optional(),
+});
+
+const BeforeTabFileReadSchema = HookEventBaseSchema.extend({
+  hook_event_name: z.literal('beforeTabFileRead'),
+  path: z.string().optional(),
+  file_path: z.string().optional(),
+});
+
+const AfterTabFileEditSchema = HookEventBaseSchema.extend({
+  hook_event_name: z.literal('afterTabFileEdit'),
+  file_path: z.string().optional(),
+  edits: z.unknown().optional(),
+});
+
+const AfterAgentThoughtSchema = HookEventBaseSchema.extend({
+  hook_event_name: z.literal('afterAgentThought'),
+  text: z.string().optional(),
+  thought: z.string().optional(),
+});
+
 const StopSchema = HookEventBaseSchema.extend({
   hook_event_name: z.literal('stop'),
   status: z.string(),
@@ -37,6 +77,12 @@ const KnownHookEventSchema = z.discriminatedUnion('hook_event_name', [
   BeforeSubmitPromptSchema,
   AfterAgentResponseSchema,
   AfterFileEditSchema,
+  BeforeShellExecutionSchema,
+  BeforeMCPExecutionSchema,
+  BeforeReadFileSchema,
+  BeforeTabFileReadSchema,
+  AfterTabFileEditSchema,
+  AfterAgentThoughtSchema,
   StopSchema,
 ]);
 
@@ -58,6 +104,7 @@ export type NormalizedHookEvent = {
   ts: string;
   hook_event_name: string;
   conversation_id: string;
+  internal_event?: boolean;
   generation_id?: string;
   model?: string;
   cursor_version?: string;
@@ -66,6 +113,11 @@ export type NormalizedHookEvent = {
   loop_count?: number;
   prompt?: TextPreview;
   response?: TextPreview;
+  thought?: TextPreview;
+  command?: TextPreview;
+  tool?: string;
+  tool_input?: TextPreview;
+  file_read?: { file_path: string };
   file_edit?: FileEditSummary;
 };
 
@@ -132,6 +184,35 @@ function pickStringField(
     }
   }
   return undefined;
+}
+
+function stringifyInput(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+  if (value && typeof value === 'object') {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function buildPreview(
+  raw: string | undefined,
+  truncateLimit: number,
+  extraPatterns?: string[],
+): TextPreview | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const redacted = redactText(raw, extraPatterns);
+  return truncateText(redacted, truncateLimit, raw.length);
 }
 
 function extractEditLengths(edit: unknown): { added: number; removed: number } {
@@ -215,6 +296,7 @@ export function normalizeHookEvent(
   const baseParse = HookEventBaseSchema.safeParse(record);
   if (baseParse.success) {
     const base = baseParse.data;
+    normalized.internal_event = base.internal_event;
     normalized.generation_id = base.generation_id;
     normalized.model = base.model;
     normalized.cursor_version = base.cursor_version;
@@ -229,23 +311,17 @@ export function normalizeHookEvent(
   const parsed = knownParse.data;
   switch (parsed.hook_event_name) {
     case 'beforeSubmitPrompt': {
-      const redacted = redactText(parsed.prompt, extraPatterns);
-      const promptPreview = truncateText(
-        redacted,
-        truncateLimit,
-        parsed.prompt.length,
-      );
-      normalized.prompt = promptPreview;
+      const promptPreview = buildPreview(parsed.prompt, truncateLimit, extraPatterns);
+      if (promptPreview) {
+        normalized.prompt = promptPreview;
+      }
       break;
     }
     case 'afterAgentResponse': {
-      const redacted = redactText(parsed.text, extraPatterns);
-      const responsePreview = truncateText(
-        redacted,
-        truncateLimit,
-        parsed.text.length,
-      );
-      normalized.response = responsePreview;
+      const responsePreview = buildPreview(parsed.text, truncateLimit, extraPatterns);
+      if (responsePreview) {
+        normalized.response = responsePreview;
+      }
       break;
     }
     case 'afterFileEdit': {
@@ -266,6 +342,65 @@ export function normalizeHookEvent(
         chars_added: edits ? charsAdded : undefined,
         chars_removed: edits ? charsRemoved : undefined,
       };
+      break;
+    }
+    case 'beforeShellExecution': {
+      const preview = buildPreview(parsed.command, truncateLimit, extraPatterns);
+      if (preview) {
+        normalized.command = preview;
+      }
+      break;
+    }
+    case 'beforeMCPExecution': {
+      const toolName = parsed.tool ? redactText(parsed.tool, extraPatterns) : undefined;
+      const inputValue =
+        stringifyInput(parsed.arguments ?? parsed.input ?? parsed.tool_input) ?? undefined;
+      const inputPreview = buildPreview(inputValue, truncateLimit, extraPatterns);
+      if (toolName) {
+        normalized.tool = toolName;
+      }
+      if (inputPreview) {
+        normalized.tool_input = inputPreview;
+      }
+      break;
+    }
+    case 'beforeReadFile':
+    case 'beforeTabFileRead': {
+      const filePath = parsed.file_path ?? parsed.path;
+      if (filePath) {
+        normalized.file_read = {
+          file_path: redactText(filePath, extraPatterns),
+        };
+      }
+      break;
+    }
+    case 'afterTabFileEdit': {
+      const edits = Array.isArray(parsed.edits) ? parsed.edits : undefined;
+      let charsAdded = 0;
+      let charsRemoved = 0;
+      if (edits) {
+        for (const edit of edits) {
+          const { added, removed } = extractEditLengths(edit);
+          charsAdded += added;
+          charsRemoved += removed;
+        }
+      }
+      if (parsed.file_path) {
+        normalized.file_edit = {
+          file_path: redactText(parsed.file_path, extraPatterns),
+          edits_count: edits?.length,
+          chars_added: edits ? charsAdded : undefined,
+          chars_removed: edits ? charsRemoved : undefined,
+        };
+      }
+      break;
+    }
+    case 'afterAgentThought': {
+      const thoughtText = parsed.thought ?? parsed.text;
+      const thoughtPreview = buildPreview(thoughtText, truncateLimit, extraPatterns);
+      if (thoughtPreview) {
+        normalized.thought = thoughtPreview;
+      }
       break;
     }
     case 'stop': {
@@ -293,6 +428,21 @@ export function summarizeHookEvent(event: NormalizedHookEvent): string {
     return `Response (${event.response.length} chars): ${shorten(
       event.response.text,
     )}`;
+  }
+  if (event.thought) {
+    return `Thought (${event.thought.length} chars): ${shorten(event.thought.text)}`;
+  }
+  if (event.command) {
+    return `Shell: ${shorten(event.command.text)}`;
+  }
+  if (event.tool) {
+    const suffix = event.tool_input
+      ? ` (${event.tool_input.length} chars)`
+      : '';
+    return `MCP: ${event.tool}${suffix}`;
+  }
+  if (event.file_read) {
+    return `Read: ${event.file_read.file_path}`;
   }
   if (event.file_edit) {
     const editsCount = event.file_edit.edits_count ?? 0;
