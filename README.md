@@ -8,9 +8,9 @@ Say you’re back in `sample-app` to finish **Fix CSV export**. Choose that thre
 
 When a thread has several conversations, choose the one you want from **Sessions**. You can also use **Search** to find a thread by title.
 
-![Thread Atlas showing three threads under sample-app and the saved decisions, next action, and linked conversations for Fix CSV export.](apps/extension/resources/thread-atlas-walkthrough.png)
+![The Thread Atlas sidebar shows threads under sample-app, billing-api, and docs-site. Fix CSV export is selected, with its saved next action, original conversations, and Copy Recap in the detail panel.](apps/extension/resources/thread-atlas-walkthrough.png)
 
-_Thread Atlas with sample threads._
+_Thread Atlas in Cursor with three sample projects and their threads._
 
 ## Install and import your first conversations
 

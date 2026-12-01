@@ -61,10 +61,10 @@ export default function Marketing() {
                 src={walkthrough}
                 width="1296"
                 height="683"
-                alt="Thread Atlas showing three threads under sample-app and the saved decisions, next action, and linked conversations for Fix CSV export."
+                alt="The Thread Atlas sidebar shows threads under sample-app, billing-api, and docs-site. Fix CSV export is selected, with its saved next action, original conversations, and Copy Recap in the detail panel."
               />
             </a>
-            <figcaption>Thread Atlas with sample threads.</figcaption>
+            <figcaption>Thread Atlas in Cursor with three sample projects and their threads.</figcaption>
           </figure>
         </section>
 
