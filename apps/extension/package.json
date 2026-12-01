@@ -2,7 +2,7 @@
   "name": "cursor-thread-atlas",
   "displayName": "Cursor Thread Atlas",
   "description": "Link and resume Cursor, Claude Code, Codex, and Grok Build conversations. Packages for Windows, macOS, and Linux on x64 and ARM64.",
-  "version": "0.0.57",
+  "version": "0.0.58",
   "icon": "resources/thread-atlas.png",
   "keywords": ["chat history", "claude code", "cursor", "codex", "grok build", "handoff"],
   "publisher": "khalidsaidi",

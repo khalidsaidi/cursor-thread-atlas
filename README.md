@@ -2,15 +2,15 @@
 
 Pick up project work across Cursor, Claude Code, Codex, and Grok Build. Link related conversations in one place, save what you decided, and return to the exact session you need.
 
-## One piece of work in Goal Guardian
+## Pick up a piece of work
 
-In the Goal Guardian documentation review, **Goal Guardian commit review** in Cursor and **Repo main ideas vs intent** in Claude Code both informed the same work. Atlas links them under **Goal Guardian documentation verification**. The saved decision is to use the current `main` branch for release claims. The next action is to check which platforms ran package checks and where real-model evidence exists.
+In this example, a Cursor chat traces a CSV export bug and a Claude Code chat reviews the fix. Link them under **Fix CSV export**. Save the decision to use the existing CSV writer and add a next action to test fields containing commas and newlines.
 
 Open either original from **Sessions** to get its full history, or choose **Copy Recap** to carry the saved goal, decision, next action, and source references into a fresh chat.
 
-![Thread Atlas in Cursor showing Goal Guardian documentation verification, its saved decision and next action, and both linked conversations.](apps/extension/resources/goal-guardian-walkthrough.png)
+![Thread Atlas detail view showing the CSV export fix, its saved decision and next action, and the two linked sessions.](apps/extension/resources/thread-atlas-walkthrough.png)
 
-_Thread Atlas v0.0.56 with sample data based on the Goal Guardian walkthrough._
+_Thread Atlas detail view with sample data._
 
 ## Install and import your first conversations
 

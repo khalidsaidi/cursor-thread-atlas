@@ -1,6 +1,6 @@
 import { ArrowDownToLine, ArrowRight, ArrowUpRight } from 'lucide-react';
 import atlasIcon from '../../../extension/resources/thread-atlas.png';
-import walkthrough from '../../../extension/resources/goal-guardian-walkthrough.png';
+import walkthrough from '../../../extension/resources/thread-atlas-walkthrough.png';
 import './Marketing.css';
 
 declare const __ATLAS_VERSION__: string;
@@ -59,14 +59,12 @@ export default function Marketing() {
             <a href={walkthrough} aria-label="View the full-size Thread Atlas screenshot">
               <img
                 src={walkthrough}
-                width="2050"
-                height="1000"
-                alt="Thread Atlas in Cursor showing Goal Guardian documentation verification, its saved decision and next action, and both linked conversations."
+                width="900"
+                height="680"
+                alt="Thread Atlas detail view showing the CSV export fix, its saved decision and next action, and the two linked sessions."
               />
             </a>
-            <figcaption>
-              Thread Atlas v0.0.56 with sample data from the Goal Guardian walkthrough.
-            </figcaption>
+            <figcaption>Thread Atlas detail view with sample data.</figcaption>
           </figure>
         </section>
 
@@ -77,26 +75,21 @@ export default function Marketing() {
               <br />
               One piece of work.
             </h2>
-            <p>
-              The Goal Guardian documentation review spanned{' '}
-              <strong>Goal Guardian commit review</strong> in Cursor and{' '}
-              <strong>Repo main ideas vs intent</strong> in Claude Code.
-            </p>
+            <p>A Cursor chat traces a CSV export bug. A Claude Code chat reviews the fix.</p>
           </div>
           <ol className="atlas-workflow">
             <li>
               <h3>Link both conversations</h3>
               <p>
                 Choose <strong>Open Thread Details</strong>, then <strong>Link Conversation</strong>
-                . Keep both under <strong>Goal Guardian documentation verification</strong>.
+                . Keep both under <strong>Fix CSV export</strong>.
               </p>
             </li>
             <li>
               <h3>Save what comes next</h3>
               <p>
-                Use <strong>Edit Work</strong> to record the decision to use current{' '}
-                <code>main</code> for release claims and the next check for platform and real-model
-                evidence.
+                Use <strong>Edit Work</strong> to save the decision to use the existing CSV writer
+                and the next test for fields containing commas and newlines.
               </p>
             </li>
             <li>

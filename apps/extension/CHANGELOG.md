@@ -6,6 +6,10 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+## [0.0.58]
+
+- Update the getting-started example and walkthrough image to show how to resume a piece of work in Thread Atlas.
+
 ## [0.0.57]
 
 - Package Windows x64 and ARM64, macOS Intel and Apple silicon, and Linux x64 and ARM64 as separate downloads.
@@ -14,7 +18,7 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [0.0.56]
 
-The Goal Guardian documentation review linked a Cursor commit review with a Claude Code discussion about the repo’s intent. The shared work carries the decision to use current `main` for release claims and the next check for platform and real-model evidence. Open either original from **Sessions**, or use **Copy Recap** to continue in a fresh chat.
+Use **Link Conversation** to group related chats. Open either original from **Sessions**, or use **Copy Recap** to continue in a fresh chat.
 
 - Link related Cursor and Claude Code conversations in a single thread. Open each original from the list of sessions.
 - Save your goal, established findings, decisions, files or branches, and next actions in **Edit Work**. **Copy Recap** includes those notes and references to the originals.

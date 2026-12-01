@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.0.58]
+
+- Update the getting-started example and walkthrough image to show how to resume a piece of work in Thread Atlas.
+
 ## [0.0.57]
 
 - Package Windows x64 and ARM64, macOS Intel and Apple silicon, and Linux x64 and ARM64 as separate downloads.
@@ -12,7 +16,7 @@
 
 ### Keep the work behind two conversations
 
-The Goal Guardian documentation review had a Cursor conversation about the commit and a Claude Code conversation about what the repo was trying to achieve. Link them with **Link Conversation**, then use **Edit Work** to save the decision to use current `main` for release claims and the next check for platform and real-model evidence.
+Use **Link Conversation** to group related chats and **Edit Work** to save a decision and next action.
 
 The **Sessions** section keeps both originals available. **Copy Recap** gives a fresh chat the saved goal, findings, decisions, next actions, and source references, with transcript excerpts labeled separately.
 

@@ -2,11 +2,11 @@
 
 **Pick up project work across Cursor, Claude Code, Codex, and Grok Build.** Bring related conversations together, keep track of what you decided, and return to the exact session you need.
 
-In the Goal Guardian documentation review, **Goal Guardian commit review** in Cursor and **Repo main ideas vs intent** in Claude Code both informed the same work. Link them under **Goal Guardian documentation verification**. Save the decision to use current `main` for release claims and the next check for platform and real-model evidence. When you come back, open either original or copy a recap into a fresh chat.
+Link a Cursor chat that traces a CSV export bug with a Claude Code chat that reviews the fix. Name the work **Fix CSV export**, save the decision to use the existing CSV writer, and record the next test for fields containing commas and newlines. Open either original when you return, or copy a recap into a fresh chat.
 
-![Thread Atlas in Cursor showing Goal Guardian documentation verification, its saved decision and next action, and both linked conversations.](resources/goal-guardian-walkthrough.png)
+![Thread Atlas detail view showing the CSV export fix, its saved decision and next action, and the two linked sessions.](resources/thread-atlas-walkthrough.png)
 
-_Thread Atlas v0.0.56 with sample data based on the Goal Guardian walkthrough._
+_Thread Atlas detail view with sample data._
 
 ## Get started
 
