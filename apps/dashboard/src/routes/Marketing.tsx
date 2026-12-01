@@ -45,8 +45,9 @@ export default function Marketing() {
             <br className="atlas-hero-break" /> Pick up the work.
           </h1>
           <p className="atlas-lede">
-            Organize project work into threads across Cursor, Claude Code, Codex, and Grok Build.
-            Each thread keeps its conversations, decisions, and next actions.
+            Find and resume threads across Cursor, Claude Code, Codex, and Grok Build. Each thread
+            keeps related conversations, decisions, and next actions together, even when the work
+            spans projects.
           </p>
           <div className="atlas-actions">
             <DownloadLink />
@@ -61,10 +62,10 @@ export default function Marketing() {
                 src={walkthrough}
                 width="1160"
                 height="680"
-                alt="Thread Atlas showing three project threads and the saved decisions, next action, and linked conversations for Fix CSV export."
+                alt="Thread Atlas showing three threads under sample-app and the saved decisions, next action, and linked conversations for Fix CSV export."
               />
             </a>
-            <figcaption>Thread Atlas with sample project threads.</figcaption>
+            <figcaption>Thread Atlas with sample threads.</figcaption>
           </figure>
         </section>
 
@@ -76,7 +77,7 @@ export default function Marketing() {
               piece of work.
             </h2>
             <p>
-              The sample project has three threads, <strong>Fix CSV export</strong>,{' '}
+              Three sample threads appear under sample-app, <strong>Fix CSV export</strong>,{' '}
               <strong>Add a download preview</strong>, and <strong>Update empty-state copy</strong>.
               Open the thread you’re working on to see its context.
             </p>

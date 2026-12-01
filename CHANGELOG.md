@@ -4,7 +4,7 @@
 
 ## [0.0.58]
 
-- Update the guide and walkthrough to show how to find and resume one of several project threads.
+- Update the guide and walkthrough to show how to find and resume one of several threads.
 
 ## [0.0.57]
 
