@@ -1,0 +1,62 @@
+name: Native release package
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/native-package.yml'
+      - 'scripts/verify-release-package.cjs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  platform:
+    name: Complete package (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-24.04, arch: x64 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm, arch: arm64 }
+          - { target: darwin-x64, runner: macos-15-intel, arch: x64 }
+          - { target: darwin-arm64, runner: macos-latest, arch: arm64 }
+          - { target: win32-x64, runner: windows-latest, arch: x64 }
+          - { target: win32-arm64, runner: windows-11-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.11.1'
+          architecture: ${{ matrix.arch }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download and extract the reviewed release VSIX
+        run: |
+          mkdir -p verification/package
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/khalidsaidi/cursor-thread-atlas/releases/download/v0.0.56/cursor-thread-atlas-0.0.56.vsix \
+            -o verification/cursor-thread-atlas-0.0.56.vsix
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, zipfile
+          package = Path('verification/cursor-thread-atlas-0.0.56.vsix')
+          assert hashlib.sha256(package.read_bytes()).hexdigest() == 'b6eaf1d39f2073f4b367819de6baaf95fea5da6b00f8bbf45c4d5e63c0924521'
+          with zipfile.ZipFile(package) as archive:
+              assert archive.testzip() is None
+              archive.extractall('verification/package')
+          PY
+      - name: Execute the packaged extension with native local history fixtures
+        run: node scripts/verify-release-package.cjs "${{ matrix.target }}" verification
+      - uses: actions/upload-artifact@v4
+        with:
+          name: complete-package-${{ matrix.target }}
+          path: verification/*.verified.json
+          if-no-files-found: error
