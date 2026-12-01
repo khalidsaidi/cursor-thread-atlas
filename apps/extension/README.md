@@ -1,6 +1,6 @@
 # Cursor Thread Atlas
 
-**Pick up project work across Cursor and Claude Code.** Bring related conversations together, keep track of what you decided, and return to the exact session you need.
+**Pick up project work across Cursor, Claude Code, Codex, and Grok Build.** Bring related conversations together, keep track of what you decided, and return to the exact session you need.
 
 In the Goal Guardian documentation review, **Goal Guardian commit review** in Cursor and **Repo main ideas vs intent** in Claude Code both informed the same work. Link them under **Goal Guardian documentation verification**. Save the decision to use current `main` for release claims and the next check for platform and real-model evidence. When you come back, open either original or copy a recap into a fresh chat.
 
@@ -10,13 +10,13 @@ _Thread Atlas v0.0.56 with sample data based on the Goal Guardian walkthrough._
 
 ## Get started
 
-1. For manual installation, get the `.vsix` from [GitHub Releases](https://github.com/khalidsaidi/cursor-thread-atlas/releases) and run **Extensions: Install from VSIX…** in Cursor’s Command Palette. Then open **Thread Atlas** in the Activity Bar.
+1. For manual installation, get the `.vsix` for your extension host from [GitHub Releases](https://github.com/khalidsaidi/cursor-thread-atlas/releases) and run **Extensions: Install from VSIX…** in Cursor’s Command Palette. Then open **Thread Atlas** in the Activity Bar.
 2. Open **History Sources** to see what Atlas can read on this machine. Choose **Refresh Local History** to import completed conversations from the available sources.
 3. Expand the current project or use **Search**. The current workspace appears first. Search shows each result’s project and source. Select a conversation to reopen it.
 
-## Verified platforms for v0.0.56
+## Download targets
 
-| Cursor extension host | Target         |
+| Cursor extension host | VSIX target    |
 | --------------------- | -------------- |
 | Windows x64           | `win32-x64`    |
 | Windows ARM64         | `win32-arm64`  |
@@ -25,7 +25,7 @@ _Thread Atlas v0.0.56 with sample data based on the Goal Guardian walkthrough._
 | Linux x64             | `linux-x64`    |
 | Linux ARM64           | `linux-arm64`  |
 
-The [reviewed v0.0.56 VSIX](https://github.com/khalidsaidi/cursor-thread-atlas/releases/tag/v0.0.56) passed [native package checks](https://github.com/khalidsaidi/cursor-thread-atlas/actions/runs/46549015822) on all six hosts. Use that download for any of the listed platforms. Claude Code Desktop history import runs in the Windows extension host, including when it reads sessions from WSL.
+The [v0.0.56 release](https://github.com/khalidsaidi/cursor-thread-atlas/releases/tag/v0.0.56) uses one reviewed VSIX for all six hosts. Starting with v0.0.57, choose the target for the host that runs Atlas. For Atlas running in Windows Cursor with an attached WSL workspace, use the Windows target. For Atlas running in a Linux extension host, use the matching Linux target.
 
 ## Connect conversations and keep your place
 
@@ -42,6 +42,8 @@ Pin important work, pause it, or mark it done using the thread’s context menu.
 | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Cursor                         | Completed conversations in a supported local Cursor history index. Reopen the original from that conversation’s Cursor workspace.                                       |
 | Claude Code Desktop on Windows | Completed, unarchived desktop sessions in locally present Claude profiles, including sessions from the Windows app that use WSL. Originals open in Claude Code Desktop. |
+| OpenAI Codex                   | Completed local Codex conversations. Open by thread link in Codex Desktop or by session ID in the Codex CLI.                                                            |
+| Grok Build                     | Completed local Grok Build terminal sessions. Resume by session ID with the official Grok Build CLI.                                                                    |
 | Older Thread Atlas records     | Saved history and recaps. Reopening the original depends on whether Atlas can match it to an available source.                                                          |
 
 Atlas imports on demand. After a chat finishes, select **Refresh** to bring it in. **History Sources** shows available, missing, or unsupported history and the last successful refresh for each source. If one source becomes unavailable, Atlas keeps what it already saved and can still import from available sources.

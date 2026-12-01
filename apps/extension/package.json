@@ -1,10 +1,10 @@
 {
   "name": "cursor-thread-atlas",
   "displayName": "Cursor Thread Atlas",
-  "description": "Link Cursor and Claude Code conversations by project, save decisions, and pick up where you left off.",
-  "version": "0.0.56",
+  "description": "Link and resume Cursor, Claude Code, Codex, and Grok Build conversations. Packages for Windows, macOS, and Linux on x64 and ARM64.",
+  "version": "0.0.57",
   "icon": "resources/thread-atlas.png",
-  "keywords": ["chat history", "claude code", "cursor", "handoff"],
+  "keywords": ["chat history", "claude code", "cursor", "codex", "grok build", "handoff"],
   "publisher": "khalidsaidi",
   "repository": {
     "type": "git",
@@ -328,7 +328,7 @@
     "viewsWelcome": [
       {
         "view": "threadAtlasView",
-        "contents": "Bring in completed chats from local Cursor and Claude Code history. Thread Atlas keeps a local archive.\n[Refresh local history](command:threadAtlas.refresh)\n[History Sources](command:threadAtlas.historySources)"
+        "contents": "Import completed local conversations from Cursor, Claude Code, Codex, and Grok Build. History Sources shows what Atlas can read here.\n[Refresh local history](command:threadAtlas.refresh)\n[History Sources](command:threadAtlas.historySources)"
       }
     ]
   },
@@ -341,7 +341,7 @@
     "watch:esbuild": "node esbuild.js --watch",
     "watch:tsc": "tsc --noEmit --watch --project tsconfig.json",
     "package": "pnpm run build-info && pnpm run check-types && pnpm run lint && node esbuild.js --production",
-    "package:vsix": "pnpm run package && node -e \"require('fs').mkdirSync('dist',{recursive:true})\" && pnpm dlx @vscode/vsce package --no-dependencies --baseImagesUrl https://raw.githubusercontent.com/khalidsaidi/cursor-thread-atlas/main/apps/extension --out dist/cursor-thread-atlas.vsix && node -e \"console.log('VSIX: '+require('path').join(process.cwd(),'dist','cursor-thread-atlas.vsix'))\"",
+    "package:vsix": "node scripts/package-vsix.cjs",
     "compile-tests": "tsc -p . --outDir out",
     "watch-tests": "tsc -p . -w --outDir out",
     "pretest": "pnpm run compile-tests && pnpm run compile && pnpm run lint",

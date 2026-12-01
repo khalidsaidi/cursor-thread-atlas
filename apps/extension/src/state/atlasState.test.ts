@@ -2,9 +2,16 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { claudeReference } from '../sources/sessionLinks';
 import { AtlasStateManager } from './atlasState';
 import { progressExcerpt } from './progressExcerpt';
 import { buildResumeText, buildThreadDetails } from '../views/threadDetailPanel';
+
+const sourcePresentation = {
+  label: (source?: string) => source === 'claude' ? 'Claude Code' : 'Cursor',
+  reference: (chat: import('./types').OriginalChat) => chat.source === 'claude'
+    ? claudeReference(chat) : [`Session ID: ${chat.id}`],
+};
 
 async function writeEvents(
   dataDir: string,
@@ -272,9 +279,9 @@ it('imports completed Cursor chats without replacing saved titles or assignments
       ],
     };
 
-    expect((await manager.refreshFromEvents(history)).imported).toBe(1);
+    expect((await manager.refreshFromEvents({ cursor: history })).imported).toBe(1);
     const reopened = await AtlasStateManager.create(dataDir);
-    expect((await reopened.refreshFromEvents(history)).imported).toBe(0);
+    expect((await reopened.refreshFromEvents({ cursor: history })).imported).toBe(0);
     expect(reopened.getSessions()).toHaveLength(2);
     expect(reopened.getSession(oldSession.sessionId)).toMatchObject({
       threadId: saved.threadId,
@@ -304,7 +311,7 @@ it('keeps Claude and Cursor originals distinct across Refresh and preserves a sa
 
   try {
     const manager = await AtlasStateManager.create(dataDir);
-    expect((await manager.refreshFromEvents(cursor, claude)).imported).toBe(2);
+    expect((await manager.refreshFromEvents({ cursor, claude })).imported).toBe(2);
     const saved = manager.getSession('claude:same-id');
     expect(saved?.originalChat).toMatchObject({ source: 'claude', title: 'Claude title' });
     expect(manager.getSession('cursor:same-id')?.originalChat).toMatchObject({ source: 'cursor', title: 'Cursor title' });
@@ -313,7 +320,7 @@ it('keeps Claude and Cursor originals distinct across Refresh and preserves a sa
     await manager.setThreadPinned(threadId, true);
 
     const reopened = await AtlasStateManager.create(dataDir);
-    expect((await reopened.refreshFromEvents(cursor, claude)).imported).toBe(0);
+    expect((await reopened.refreshFromEvents({ cursor, claude })).imported).toBe(0);
     expect(reopened.getSessions()).toHaveLength(2);
     expect(reopened.getSession('claude:same-id')?.threadId).toBe(threadId);
     expect(reopened.getThread(threadId)).toMatchObject({ title: 'Owner title', pinned: true });
@@ -334,10 +341,9 @@ it('copies a complete progress excerpt and identifies the original when no next 
     expect(progressExcerpt(`${complete}\n2. ${'Details '.repeat(80)}`)).toBe(complete);
 
     const manager = await AtlasStateManager.create(dataDir);
-    await manager.refreshFromEvents(undefined, {
+    await manager.refreshFromEvents({ claude: {
       status: 'Claude history available',
       chats: [{
-        source: 'claude',
         id,
         cliSessionId,
         title: 'Original testing chat',
@@ -345,14 +351,14 @@ it('copies a complete progress excerpt and identifies the original when no next 
         lastEventAt: at,
         latestResponse: { text: response.slice(0, 499) + '…', at },
       }],
-    });
+    } });
     const thread = manager.getThreads()[0];
     const details = buildThreadDetails(manager.getState(), thread.threadId);
     expect(details).toBeDefined();
     if (!details) {
       return;
     }
-    const recap = buildResumeText(details);
+    const recap = buildResumeText(details, sourcePresentation);
     expect(recap).toContain('Saved next actions\nNo next action was saved in Thread Atlas.');
     expect(recap).toContain(`\n> ${complete}`);
     expect(recap).toContain(`Claude Code · Original testing chat\nclaude://claude.ai/epitaxy/${id}`);
@@ -360,7 +366,7 @@ it('copies a complete progress excerpt and identifies the original when no next 
     expect(recap).not.toContain('The second check');
 
     details.thread.plan.nextActions.push('Run the second check.');
-    expect(buildResumeText(details)).toContain('Saved next actions\n- Run the second check.');
+    expect(buildResumeText(details, sourcePresentation)).toContain('Saved next actions\n- Run the second check.');
   } finally {
     await fs.rm(dataDir, { recursive: true, force: true });
   }
@@ -384,7 +390,7 @@ it('keeps linked originals and saved work on a partial refresh and a retry', asy
       }],
     };
     const manager = await AtlasStateManager.create(dataDir);
-    await manager.refreshFromEvents(cursor, claude);
+    await manager.refreshFromEvents({ cursor, claude });
     const workId = manager.getSession(`cursor:${cursorId}`)?.threadId ?? '';
     const claudeSuccess = manager.getState().historySources?.claude?.lastSuccessAt;
     expect(claudeSuccess).toBeTruthy();
@@ -401,13 +407,13 @@ it('keeps linked originals and saved work on a partial refresh and a retry', asy
     await manager.saveWorkNotes(workId, notes);
 
     const retry = await AtlasStateManager.create(dataDir);
-    await retry.refreshFromEvents(cursor, { chats: [], availability: 'missing', status: 'Claude Code history is missing.' });
+    await retry.refreshFromEvents({ cursor, claude: { chats: [], availability: 'missing', status: 'Claude Code history is missing.' } });
     expect(retry.getState().historySources?.claude).toMatchObject({
       availability: 'missing',
       lastSuccessAt: claudeSuccess,
     });
     expect(retry.getState().historySources?.cursor?.availability).toBe('available');
-    expect((await retry.refreshFromEvents(cursor, claude)).imported).toBe(0);
+    expect((await retry.refreshFromEvents({ cursor, claude })).imported).toBe(0);
     expect(retry.getSessionsForThread(workId)).toHaveLength(2);
     expect(retry.getState().activeThreadId).toBe(workId);
     expect(retry.getThread(workId)).toMatchObject({ title: 'Verify release', pinned: true, plan: notes });
@@ -415,7 +421,7 @@ it('keeps linked originals and saved work on a partial refresh and a retry', asy
     if (!details) {
       throw new Error('Linked work was not found.');
     }
-    const recap = buildResumeText(details);
+    const recap = buildResumeText(details, sourcePresentation);
     expect(recap).toContain('Established findings (saved)\nThe local command finished.');
     expect(recap).toContain('Saved decisions\n- Use local evidence.');
     expect(recap).toContain('Saved next actions\n- Compare the two outputs.');

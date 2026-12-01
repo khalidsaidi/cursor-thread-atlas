@@ -4,24 +4,8 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import * as vscode from 'vscode';
 import { progressExcerpt, PROGRESS_EXCERPT_LIMIT } from './progressExcerpt';
-import { isPlaceholderChatTitle, type ChatEvidence, type ChatSource, type HistoryStatus } from './types';
-
-export type LocalChat = {
-  source?: ChatSource;
-  id: string;
-  cliSessionId?: string;
-  title: string;
-  root?: string;
-  startedAt: string;
-  lastEventAt: string;
-  latestResponse?: ChatEvidence['latestResponse'];
-};
-
-export type LocalHistory = {
-  chats: LocalChat[];
-  status: string;
-  availability?: HistoryStatus['availability'];
-};
+import { isPlaceholderChatTitle, type HistoryStatus } from './types';
+import type { LocalChat, LocalHistory } from '../sources/registry';
 
 function databasePath(dataDir: string) {
   return path.join(path.dirname(dataDir), 'state.vscdb');

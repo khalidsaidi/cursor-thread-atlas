@@ -3,23 +3,16 @@ import atlasIcon from '../../../extension/resources/thread-atlas.png';
 import walkthrough from '../../../extension/resources/goal-guardian-walkthrough.png';
 import './Marketing.css';
 
-declare const __ATLAS_DOWNLOAD__: string;
 declare const __ATLAS_VERSION__: string;
+declare const __ATLAS_PLATFORMS__: { target: string; label: string; download: string }[];
 
 const repository = 'https://github.com/khalidsaidi/cursor-thread-atlas';
-const download = __ATLAS_DOWNLOAD__
-  ? `${import.meta.env.BASE_URL}${__ATLAS_DOWNLOAD__}`
-  : `${repository}/releases`;
 
 function DownloadLink({ compact = false }) {
   return (
-    <a
-      className={`atlas-button ${compact ? 'atlas-button-compact' : ''}`}
-      href={download}
-      download={__ATLAS_DOWNLOAD__ ? true : undefined}
-    >
+    <a className={`atlas-button ${compact ? 'atlas-button-compact' : ''}`} href="#downloads">
       <ArrowDownToLine size={17} aria-hidden="true" />
-      Download VSIX
+      Choose a platform
     </a>
   );
 }
@@ -52,8 +45,8 @@ export default function Marketing() {
             <br className="atlas-hero-break" /> you left off.
           </h1>
           <p className="atlas-lede">
-            Link Cursor and Claude Code conversations, save the decision and next action, and return
-            to the original chat whenever you need it.
+            Link conversations across Cursor, Claude Code, Codex, and Grok Build. Save the decision
+            and next action and return to the original chat whenever you need it.
           </p>
           <div className="atlas-actions">
             <DownloadLink />
@@ -72,7 +65,7 @@ export default function Marketing() {
               />
             </a>
             <figcaption>
-              Thread Atlas v{__ATLAS_VERSION__} with sample data from the Goal Guardian walkthrough.
+              Thread Atlas v0.0.56 with sample data from the Goal Guardian walkthrough.
             </figcaption>
           </figure>
         </section>
@@ -123,7 +116,8 @@ export default function Marketing() {
               <h2>Install in Cursor</h2>
               <ol>
                 <li>
-                  Download the <code>.vsix</code> file.
+                  Download the <code>.vsix</code> for the operating system and processor running the
+                  Cursor extension.
                 </li>
                 <li>
                   Run <strong>Extensions: Install from VSIX…</strong> in Cursor’s Command Palette
@@ -135,7 +129,24 @@ export default function Marketing() {
                   .
                 </li>
               </ol>
-              <DownloadLink />
+              <h3 id="downloads">Downloads by platform</h3>
+              <ul className="atlas-platforms">
+                {__ATLAS_PLATFORMS__.map(({ target, label, download }) => (
+                  <li key={target}>
+                    {download ? (
+                      <a href={`${import.meta.env.BASE_URL}${download}`} download>
+                        {label}
+                      </a>
+                    ) : (
+                      label
+                    )}
+                    <code>{target}</code>
+                  </li>
+                ))}
+              </ul>
+              <a className="atlas-text-link" href={`${repository}/releases/latest`}>
+                GitHub Releases <ArrowUpRight size={14} aria-hidden="true" />
+              </a>
             </div>
             <div>
               <h3>Supported history</h3>
@@ -150,6 +161,12 @@ export default function Marketing() {
                   Completed, unarchived sessions from local profiles, including WSL sessions opened
                   from the Windows app.
                 </dd>
+                <dt>OpenAI Codex</dt>
+                <dd>
+                  Completed local conversations. Open in Codex Desktop or resume in the Codex CLI.
+                </dd>
+                <dt>Grok Build</dt>
+                <dd>Completed local terminal sessions. Resume with the official Grok Build CLI.</dd>
                 <dt>Earlier Thread Atlas records</dt>
                 <dd>
                   Saved history and recaps. Original sessions can open when Atlas can match them to

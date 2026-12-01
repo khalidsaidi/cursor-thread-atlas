@@ -1,11 +1,6 @@
-name: Native release package
+name: Native release packages
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/native-package.yml'
-      - 'scripts/verify-release-package.cjs'
   workflow_dispatch:
 
 permissions:
@@ -31,32 +26,42 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '24.11.1'
           architecture: ${{ matrix.arch }}
+          cache: pnpm
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Download and extract the reviewed release VSIX
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -C apps/extension test:unit
+      - name: Build the platform VSIX
+        run: pnpm package:vsix --target "${{ matrix.target }}"
+      - name: Extract the platform VSIX
+        env:
+          ATLAS_TARGET: ${{ matrix.target }}
         run: |
-          mkdir -p verification/package
-          curl --fail --silent --show-error --location --retry 3 \
-            https://github.com/khalidsaidi/cursor-thread-atlas/releases/download/v0.0.56/cursor-thread-atlas-0.0.56.vsix \
-            -o verification/cursor-thread-atlas-0.0.56.vsix
           python - <<'PY'
+          import json, os, shutil, zipfile
           from pathlib import Path
-          import hashlib, zipfile
-          package = Path('verification/cursor-thread-atlas-0.0.56.vsix')
-          assert hashlib.sha256(package.read_bytes()).hexdigest() == 'b6eaf1d39f2073f4b367819de6baaf95fea5da6b00f8bbf45c4d5e63c0924521'
+          extension = Path('apps/extension')
+          manifest = json.loads((extension / 'package.json').read_text(encoding='utf-8'))
+          package = extension / 'dist' / f"{manifest['name']}-{manifest['version']}-{os.environ['ATLAS_TARGET']}.vsix"
+          verification = Path('verification')
+          verification.mkdir()
+          shutil.copyfile(package, verification / package.name)
           with zipfile.ZipFile(package) as archive:
               assert archive.testzip() is None
-              archive.extractall('verification/package')
+              archive.extractall(verification / 'package')
           PY
-      - name: Execute the packaged extension with native local history fixtures
+      - name: Execute the archive with native local history fixtures
         run: node scripts/verify-release-package.cjs "${{ matrix.target }}" verification
       - uses: actions/upload-artifact@v4
         with:
           name: complete-package-${{ matrix.target }}
-          path: verification/*.verified.json
+          path: |
+            verification/*.vsix
+            verification/*.vsix.verified.json
           if-no-files-found: error

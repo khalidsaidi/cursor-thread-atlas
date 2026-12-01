@@ -6,6 +6,12 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+## [0.0.57]
+
+- Package Windows x64 and ARM64, macOS Intel and Apple silicon, and Linux x64 and ARM64 as separate downloads.
+- Import completed OpenAI Codex and Grok Build conversations through **Refresh**. Find them by project and reopen supported originals from Atlas.
+- Use one connector contract for history discovery, import, session references, and reopening.
+
 ## [0.0.56]
 
 The Goal Guardian documentation review linked a Cursor commit review with a Claude Code discussion about the repo’s intent. The shared work carries the decision to use current `main` for release claims and the next check for platform and real-model evidence. Open either original from **Sessions**, or use **Copy Recap** to continue in a fresh chat.

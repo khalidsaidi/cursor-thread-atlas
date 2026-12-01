@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.0.57]
+
+- Package Windows x64 and ARM64, macOS Intel and Apple silicon, and Linux x64 and ARM64 as separate downloads.
+- Import completed OpenAI Codex and Grok Build conversations through **Refresh**. Find them by project and reopen supported originals from Atlas.
+- Use one connector contract for history discovery, import, session references, and reopening.
+
 ## [0.0.56]
 
 ### Keep the work behind two conversations

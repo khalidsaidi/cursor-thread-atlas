@@ -9,8 +9,15 @@ const extensionDir = path.resolve(__dirname, '../extension');
 const { version } = JSON.parse(readFileSync(path.join(extensionDir, 'package.json'), 'utf8')) as {
   version: string;
 };
-const vsix = path.join(extensionDir, 'dist/cursor-thread-atlas.vsix');
-const download = existsSync(vsix) ? `downloads/cursor-thread-atlas-${version}.vsix` : '';
+const platforms = JSON.parse(readFileSync(path.join(extensionDir, 'platforms.json'), 'utf8')) as {
+  target: string;
+  label: string;
+}[];
+const packages = platforms.map(({ target, label }) => {
+  const filename = `cursor-thread-atlas-${version}-${target}.vsix`;
+  const file = path.join(extensionDir, 'dist', filename);
+  return { target, label, file, download: existsSync(file) ? `downloads/${filename}` : '' };
+});
 
 export default defineConfig({
   plugins: [
@@ -18,22 +25,28 @@ export default defineConfig({
     {
       name: 'thread-atlas-release-download',
       configureServer(server) {
-        if (!download) return;
-        server.middlewares.use(`/${download}`, (_request, response) => {
-          response.setHeader('Content-Type', 'application/octet-stream');
-          response.end(readFileSync(vsix));
-        });
+        for (const { download, file } of packages) {
+          if (!download) continue;
+          server.middlewares.use(`/${download}`, (_request, response) => {
+            response.setHeader('Content-Type', 'application/octet-stream');
+            response.end(readFileSync(file));
+          });
+        }
       },
       generateBundle() {
-        if (download) {
-          this.emitFile({ type: 'asset', fileName: download, source: readFileSync(vsix) });
+        for (const { download, file } of packages) {
+          if (download) {
+            this.emitFile({ type: 'asset', fileName: download, source: readFileSync(file) });
+          }
         }
       },
     },
   ],
   define: {
     __ATLAS_VERSION__: JSON.stringify(version),
-    __ATLAS_DOWNLOAD__: JSON.stringify(download),
+    __ATLAS_PLATFORMS__: JSON.stringify(
+      packages.map(({ target, label, download }) => ({ target, label, download })),
+    ),
   },
   resolve: {
     alias: {

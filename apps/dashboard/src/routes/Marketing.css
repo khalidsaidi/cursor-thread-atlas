@@ -191,6 +191,21 @@
 .atlas-install li + li {
   margin-top: 8px;
 }
+.atlas-site .atlas-platforms {
+  list-style: none;
+  margin: 8px 0 18px;
+  padding: 0;
+}
+.atlas-platforms li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.atlas-platforms a {
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 .atlas-install dt {
   font-weight: 700;
   margin-top: 14px;

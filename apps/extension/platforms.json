@@ -1,0 +1,8 @@
+[
+  { "target": "win32-x64", "label": "Windows x64" },
+  { "target": "win32-arm64", "label": "Windows ARM64" },
+  { "target": "darwin-x64", "label": "macOS Intel" },
+  { "target": "darwin-arm64", "label": "macOS Apple silicon" },
+  { "target": "linux-x64", "label": "Linux x64" },
+  { "target": "linux-arm64", "label": "Linux ARM64" }
+]

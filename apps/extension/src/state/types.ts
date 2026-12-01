@@ -24,7 +24,7 @@ export type ChatEvidence = {
   latestResponse?: { text: string; at: string };
 };
 
-export type ChatSource = 'cursor' | 'claude';
+export type ChatSource = string;
 
 export type HistoryStatus = {
   availability: 'available' | 'missing' | 'unsupported' | 'error';
@@ -32,8 +32,17 @@ export type HistoryStatus = {
   lastSuccessAt?: string;
 };
 
-export function legacyHistorySuccess(status?: string, at?: string): string | undefined {
-  return /^.+ history: \d+ (completed chats|sessions) available$/.test(status ?? '') ? at : undefined;
+export function lastHistorySuccess(
+  state: Pick<AtlasState, 'historySources' | 'cursorHistoryStatus' | 'claudeHistoryStatus' | 'lastIngestedAt'>,
+  source: ChatSource,
+): string | undefined {
+  const saved = state.historySources?.[source];
+  if (saved) {
+    return saved.lastSuccessAt;
+  }
+  const legacy = source === 'cursor' ? state.cursorHistoryStatus
+    : source === 'claude' ? state.claudeHistoryStatus : undefined;
+  return /^.+ history: \d+ (completed chats|sessions) available$/.test(legacy ?? '') ? state.lastIngestedAt : undefined;
 }
 
 export type OriginalChat = {
@@ -42,17 +51,12 @@ export type OriginalChat = {
   title: string;
   root?: string;
   cliSessionId?: string;
+  metadata?: Record<string, string>;
 };
 
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 export const CLAUDE_DESKTOP_ID = new RegExp('^local_' + UUID + '$', 'i');
 export const CHAT_UUID = new RegExp('^' + UUID + '$', 'i');
-
-export function claudeSessionLink(chat?: OriginalChat): string | undefined {
-  return chat?.source === 'claude' && CLAUDE_DESKTOP_ID.test(chat.id)
-    ? `claude://claude.ai/epitaxy/${chat.id}`
-    : undefined;
-}
 
 export type Session = {
   sessionId: string;
@@ -179,8 +183,4 @@ export function getOriginalChat(session: Session): OriginalChat | undefined {
         title: session.cursorTitle ?? session.titleCandidate,
       }
     : undefined;
-}
-
-export function sourceLabel(source?: ChatSource): string {
-  return source === 'claude' ? 'Claude Code' : source === 'cursor' ? 'Cursor' : 'Atlas archive';
 }

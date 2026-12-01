@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { projectRootKey } from '../state/atlasState';
-import { getOriginalChat, isManuallyEmptyThread, sourceLabel } from '../state/types';
+import type { SourcePresentation } from '../sources/registry';
+import { getOriginalChat, isManuallyEmptyThread } from '../state/types';
 import type { AtlasState, OriginalChat, Session, Thread } from '../state/types';
 
 type ThreadEntry = {
@@ -112,6 +113,7 @@ export class ThreadAtlasTreeProvider
     state: AtlasState,
     private readonly currentRoots: () => string[],
     private hidden: Set<string>,
+    private readonly sources: SourcePresentation,
   ) {
     this.refresh(state);
   }
@@ -248,7 +250,7 @@ export class ThreadAtlasTreeProvider
       const openWork = originals.length > 1;
       items.push({
         label: thread.title,
-        description: `${groups.join(', ')} · ${openWork ? 'Work' : sourceLabel(latest?.source)}`,
+        description: `${groups.join(', ')} · ${openWork ? 'Work' : this.sources.label(latest?.source)}`,
         sessionId: openWork ? undefined : latest?.sessionId,
         openWork,
         thread,
@@ -260,7 +262,7 @@ export class ThreadAtlasTreeProvider
         }
         items.push({
           label: original.title,
-          description: `${groups.join(', ')} · ${sourceLabel(original.source)}`,
+          description: `${groups.join(', ')} · ${this.sources.label(original.source)}`,
           detail: `${thread.title} · ${original.id.slice(-8)}`,
           sessionId: original.sessionId,
           thread,

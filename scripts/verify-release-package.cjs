@@ -9,8 +9,8 @@ const { fileURLToPath, pathToFileURL } = require('node:url');
 
 const [target, verificationDirectory] = process.argv.slice(2);
 const verification = path.resolve(verificationDirectory);
-const version = '0.0.56';
-const archive = path.join(verification, `cursor-thread-atlas-${version}.vsix`);
+const { version } = require('../apps/extension/package.json');
+const archive = path.join(verification, `cursor-thread-atlas-${version}-${target}.vsix`);
 const extensionDirectory = path.join(verification, 'package', 'extension');
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const sha256 = hash(fs.readFileSync(archive));
@@ -18,16 +18,18 @@ const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 const manifest = readJson(path.join(extensionDirectory, 'package.json'));
 
 assert.equal(`${process.platform}-${process.arch}`, target);
-assert.equal(sha256, 'b6eaf1d39f2073f4b367819de6baaf95fea5da6b00f8bbf45c4d5e63c0924521');
 assert.equal(manifest.version, version);
 assert.equal(`${manifest.publisher}.${manifest.name}`, 'khalidsaidi.cursor-thread-atlas');
-assert.doesNotMatch(fs.readFileSync(path.join(verification, 'package', 'extension.vsixmanifest'), 'utf8'), /TargetPlatform=/);
+assert.ok(fs.readFileSync(path.join(verification, 'package', 'extension.vsixmanifest'), 'utf8')
+  .includes(`TargetPlatform="${target}"`));
 
 const cursorId = 'a0000000-0000-4000-8000-000000000001';
 const secondId = 'a0000000-0000-4000-8000-000000000002';
 const claudeId = 'local_b0000000-0000-4000-8000-000000000001';
 const at = Date.UTC(2026, 10, 30);
 const onWindows = process.platform === 'win32';
+const codexId = 'a0000000-0000-4000-8000-000000000003';
+const grokId = 'a0000000-0000-4000-8000-000000000004';
 
 async function verify(root) {
   const data = path.join(root, 'globalStorage', 'khalidsaidi.cursor-thread-atlas');
@@ -38,6 +40,30 @@ async function verify(root) {
   fs.mkdirSync(data, { recursive: true });
   fs.mkdirSync(workspace);
   process.env.APPDATA = appData;
+  if (onWindows) process.env.USERPROFILE = root;
+
+  const codexHome = path.join(root, '.codex');
+  const codexSessions = path.join(codexHome, 'sessions', '2026', '11', '30');
+  const grokHome = path.join(root, '.grok');
+  const grokSession = path.join(grokHome, 'sessions', encodeURIComponent(workspace), grokId);
+  fs.mkdirSync(codexSessions, { recursive: true });
+  fs.mkdirSync(grokSession, { recursive: true });
+  process.env.CODEX_HOME = codexHome;
+  process.env.GROK_HOME = grokHome;
+  const iso = new Date(at).toISOString();
+  const jsonl = (...records) => records.map((record) => JSON.stringify(record)).join('\n');
+  fs.writeFileSync(path.join(codexHome, 'session_index.jsonl'), jsonl({ id: codexId, thread_name: 'Check Codex output' }));
+  fs.writeFileSync(path.join(codexSessions, 'rollout-package.jsonl'), jsonl(
+    { type: 'session_meta', timestamp: iso, payload: { id: codexId, cwd: workspace, source: 'vscode' } },
+    { type: 'event_msg', timestamp: iso, payload: { type: 'task_complete', last_agent_message: 'Codex verified the package.' } },
+  ));
+  fs.writeFileSync(path.join(grokSession, 'summary.json'), JSON.stringify({
+    info: { id: grokId, cwd: workspace }, created_at: iso, generated_title: 'Check Grok Build output',
+  }));
+  fs.writeFileSync(path.join(grokSession, 'events.jsonl'), jsonl({ type: 'turn_ended', outcome: 'completed', ts: iso }));
+  fs.writeFileSync(path.join(grokSession, 'chat_history.jsonl'), jsonl(
+    { type: 'assistant', content: [{ type: 'text', text: 'Grok verified the package.' }] },
+  ));
 
   const uri = { scheme: 'file', path: pathToFileURL(workspace).pathname };
   const db = new DatabaseSync(dbPath);
@@ -141,7 +167,11 @@ async function verify(root) {
   assert.equal(sourceRows.find(({ label }) => label === 'Claude Code').status.availability, onWindows ? 'available' : 'unsupported');
   await run('refresh');
   const imported = readJson(snapshotPath);
-  assert.equal(imported.sessions.length, onWindows ? 3 : 2);
+  assert.equal(imported.sessions.length, onWindows ? 5 : 4);
+  const codex = imported.sessions.find(({ sessionId }) => sessionId === `codex:${codexId}`);
+  const grok = imported.sessions.find(({ sessionId }) => sessionId === `grok:${grokId}`);
+  assert.equal(codex?.originalChat.title, 'Check Codex output');
+  assert.equal(grok?.originalChat.title, 'Check Grok Build output');
   assert.equal(hash(fs.readFileSync(dbPath)), before);
   const original = imported.sessions.find((item) => item.originalChat.id === cursorId);
   const work = imported.threads.find((item) => item.threadId === original.threadId);
@@ -174,23 +204,35 @@ async function verify(root) {
     const claude = linked.find((item) => item.originalChat.id === claudeId);
     await run('openOriginal', work.threadId, claude.sessionId);
     assert.equal(opened.at(-1), `claude://claude.ai/epitaxy/${claudeId}`);
+    await run('openOriginal', codex.threadId, codex.sessionId);
+    assert.equal(opened.at(-1), `codex://threads/${codexId}`);
   }
+  fs.renameSync(path.join(grokHome, 'sessions'), path.join(grokHome, 'offline'));
+  await run('refresh');
+  const offline = readJson(snapshotPath);
+  assert.equal(offline.sessions.length, imported.sessions.length);
+  assert.equal(offline.index.historySources.grok.availability, 'missing');
+  assert.equal(offline.index.historySources.grok.lastSuccessAt, refreshed.index.historySources.grok.lastSuccessAt);
+  fs.renameSync(path.join(grokHome, 'offline'), path.join(grokHome, 'sessions'));
+  await run('refresh');
+  assert.equal(readJson(snapshotPath).sessions.length, imported.sessions.length);
   assert.deepEqual(errors, []);
   return {
     target, version, sha256, runtime: process.version,
-    sourceCommit: 'c5869094336c3311f5c3e02d618fa7484b22d2c2',
+    sourceCommit: process.env.GITHUB_SHA,
     hostInterface: 'test double for Cursor editor APIs',
     checks: {
       readOnlyOpen: true, nativeSqliteImport: true, repeatRefresh: true,
       linkedConversations: true, savedWork: true, recap: true, originalDispatch: true,
       claudeDesktopHistory: onWindows ? 'fixture passed' : 'unsupported status verified',
+      codexHistory: true, grokBuildHistory: true, sourceRecovery: true,
     },
   };
 }
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-native-verification-'));
 verify(root).then((receipt) => {
-  fs.writeFileSync(path.join(verification, `${target}.vsix.verified.json`), JSON.stringify(receipt, null, 2) + '\n');
+  fs.writeFileSync(archive + '.verified.json', JSON.stringify(receipt, null, 2) + '\n');
   console.log(`Packaged Thread Atlas ${version} verified on ${target} under Node ${process.version}.`);
 }).catch((error) => {
   console.error(error);

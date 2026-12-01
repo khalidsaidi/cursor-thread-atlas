@@ -1,13 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import type * as vscode from 'vscode';
+import type { SourcePresentation } from '../sources/registry';
 import { isAmbientConversation } from '../state/atlasState';
 import { savedProgressExcerpt } from '../state/progressExcerpt';
 import {
-  claudeSessionLink,
   getOriginalChat,
-  sourceLabel,
   type AtlasState,
-  type OriginalChat,
   type Project,
   type Session,
   type Thread,
@@ -21,22 +19,6 @@ type ThreadDetails = {
 };
 
 const NO_NEXT_ACTION = 'No next action was saved in Thread Atlas.';
-
-function originalSessionReference(original?: OriginalChat): string[] {
-  if (!original) {
-    return ['Atlas archive. No original chat is linked.'];
-  }
-  const lines = [`${sourceLabel(original.source)} · ${original.title}`];
-  const link = claudeSessionLink(original);
-  lines.push(link ?? `Session ID: ${original.id}`);
-  if (original.cliSessionId) {
-    lines.push(`Claude Code session ID: ${original.cliSessionId}`);
-  }
-  if (original.source === 'cursor' && original.root) {
-    lines.push(`Cursor workspace: ${original.root}`);
-  }
-  return lines;
-}
 
 export function buildThreadDetails(state: AtlasState, threadId: string): ThreadDetails | undefined {
   const thread = state.threads.find((item) => item.threadId === threadId);
@@ -96,7 +78,7 @@ export function buildResumeText({
   projects,
   files,
   sessions,
-}: ThreadDetails): string {
+}: ThreadDetails, sources: SourcePresentation): string {
   const { goal, established, decisions, references, constraints, currentPlan, nextActions } = thread.plan;
   const lines = ['Continue the Thread Atlas work below.', '', 'Thread', thread.title];
   lines.push('', 'Goal', goal || 'No goal was saved in Thread Atlas.');
@@ -131,13 +113,13 @@ export function buildResumeText({
   }
   const originals = sessions.flatMap((session) => {
     const original = getOriginalChat(session);
-    return original ? [originalSessionReference(original)] : [];
+    return original ? [[`${sources.label(original.source)} · ${original.title}`, ...sources.reference(original)]] : [];
   });
   lines.push('', 'Original sessions');
   if (originals.length) {
     lines.push(...originals.flatMap((reference, index) => index ? ['', ...reference] : reference));
   } else {
-    lines.push(...originalSessionReference());
+    lines.push('Atlas archive. No original chat is linked.');
   }
   const excerpts = sessions.flatMap((session) => {
     const response = session.confirmedChat?.latestResponse;
@@ -146,7 +128,7 @@ export function buildResumeText({
       return [];
     }
     const original = getOriginalChat(session);
-    return [{ text, at: response.at, title: original?.title ?? session.titleCandidate, source: sourceLabel(original?.source) }];
+    return [{ text, at: response.at, title: original?.title ?? session.titleCandidate, source: sources.label(original?.source) }];
   }).sort((a, b) => b.at.localeCompare(a.at)).slice(0, 4);
   if (excerpts.length) {
     lines.push('', 'Transcript excerpts (recorded replies)');
@@ -169,7 +151,7 @@ function noteField(name: string, label: string, value: string, rows: number) {
   return `<label>${label}<textarea name="${name}" rows="${rows}">${escapeHtml(value)}</textarea></label>`;
 }
 
-export function renderThreadDetails(panel: vscode.WebviewPanel, details: ThreadDetails) {
+export function renderThreadDetails(panel: vscode.WebviewPanel, details: ThreadDetails, sources: SourcePresentation) {
   const { thread, projects, files, sessions } = details;
   const { plan } = thread;
   const nonce = randomBytes(16).toString('hex');
@@ -180,17 +162,17 @@ export function renderThreadDetails(panel: vscode.WebviewPanel, details: ThreadD
       const original = getOriginalChat(session);
       const title = original?.title ?? session.titleCandidate;
       const source = original || session.confirmedChat
-        ? sourceLabel(original?.source)
+        ? sources.label(original?.source)
         : isAmbientConversation(session.conversationId)
           ? 'Ambient'
           : 'Unverified';
       const response = session.confirmedChat?.latestResponse;
       const excerpt = response && savedProgressExcerpt(response.text);
       const button = original
-        ? `<button type="button" data-session="${escapeHtml(session.sessionId)}" aria-label="Open ${escapeHtml(title)} in ${source}">Open in ${source}</button>`
+        ? `<button type="button" data-session="${escapeHtml(session.sessionId)}" aria-label="Open ${escapeHtml(title)} in ${escapeHtml(source)}">Open in ${escapeHtml(source)}</button>`
         : '';
       return `<li><div class="session"><div><strong>${escapeHtml(title)}</strong>
-      <div class="meta">${escapeHtml(formatDate(session.lastEventAt))} · ${source}</div>
+      <div class="meta">${escapeHtml(formatDate(session.lastEventAt))} · ${escapeHtml(source)}</div>
       </div>${button}</div>
       ${excerpt ? `<blockquote>${escapeHtml(excerpt)}</blockquote>` : ''}</li>`;
     })

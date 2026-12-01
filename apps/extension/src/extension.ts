@@ -1,15 +1,12 @@
 import * as vscode from 'vscode';
 import { configureScorer, registerModelCommands } from './gp/modelCommands';
-import { AtlasStateManager, projectRootKey, readRecordedEvents } from './state/atlasState';
-import { probeClaudeHistory, readClaudeHistory } from './state/claudeHistory';
-import { probeCursorHistory, readCursorHistory, workspaceRoot, type LocalHistory } from './state/cursorHistory';
+import { AtlasStateManager, readRecordedEvents } from './state/atlasState';
+import { createConversationSources } from './sources';
+import { workspaceRoot } from './state/cursorHistory';
 import { summarizeHookEvent } from './state/hookTypes';
 import {
-  CHAT_UUID,
-  claudeSessionLink,
   getOriginalChat,
-  legacyHistorySuccess,
-  sourceLabel,
+  lastHistorySuccess,
   type ChatSource,
   type HistoryStatus,
   type Thread,
@@ -25,7 +22,6 @@ import {
 
 type ThreadArgument = string | { thread?: Thread };
 
-const sources = ['cursor', 'claude'] as const;
 const availabilityLabel: Record<HistoryStatus['availability'], string> = {
   available: 'Found',
   missing: 'Missing',
@@ -71,10 +67,12 @@ export async function activate(context: vscode.ExtensionContext) {
   const output = vscode.window.createOutputChannel('Thread Atlas Audit');
   const hiddenProjectsKey = 'hiddenProjects';
   let hiddenProjects = new Set(context.globalState.get<string[]>(hiddenProjectsKey, []));
+  const sources = createConversationSources(dataDir, currentWorkspaceRoots, () => stateManager.getState().projects);
   const treeProvider = new ThreadAtlasTreeProvider(
     stateManager.getState(),
     currentWorkspaceRoots,
     hiddenProjects,
+    sources,
   );
   async function setHiddenProjects(hidden: Set<string>) {
     await context.globalState.update(hiddenProjectsKey, [...hidden]);
@@ -91,33 +89,30 @@ export async function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(output, treeProvider, treeView, statusBar);
 
   const panels = new Map<string, vscode.WebviewPanel>();
-  const sourceProbes = { cursor: () => probeCursorHistory(dataDir), claude: probeClaudeHistory };
-  let observedSources = await checkSources();
-  async function checkSources() {
-    const [cursor, claude] = await Promise.all([sourceProbes.cursor(), sourceProbes.claude()]);
-    return { cursor, claude };
-  }
+  let observedSources = await sources.probe();
 
-  function sourceStatus(source: ChatSource) {
+  function sourceStatus(source: ChatSource, observed: HistoryStatus): HistoryStatus {
     const state = stateManager.getState();
-    const observed = observedSources[source];
     const saved = state.historySources?.[source];
-    const legacy = source === 'cursor' ? state.cursorHistoryStatus : state.claudeHistoryStatus;
-    const lastSuccessAt = saved ? saved.lastSuccessAt : legacyHistorySuccess(legacy, state.lastIngestedAt);
+    const lastSuccessAt = lastHistorySuccess(state, source);
     return {
-      ...(observed.availability === 'available' && saved ? saved : observed),
+      ...(observed.availability === 'available' && saved && ['available', 'error'].includes(saved.availability) ? saved : observed),
       lastSuccessAt,
     };
   }
 
+  function hasSourceIssue({ status }: { status: HistoryStatus }) {
+    return status.availability === 'error' || Boolean(status.lastSuccessAt && status.availability !== 'available');
+  }
+
   function sourceRows() {
-    return sources.map((source) => {
-      const status = sourceStatus(source);
+    return [...observedSources].map(([source, observed]) => {
+      const status = sourceStatus(source, observed);
       const last = status.lastSuccessAt
         ? `Last successful refresh ${new Date(status.lastSuccessAt).toLocaleString()}`
         : 'No successful refresh recorded';
       return {
-        label: sourceLabel(source),
+        label: sources.label(source),
         description: availabilityLabel[status.availability],
         detail: `${status.detail} ${last}`,
         status,
@@ -139,7 +134,7 @@ export async function activate(context: vscode.ExtensionContext) {
     statusBar.show();
     const rows = sourceRows();
     const needsImport = !rows.some(({ status }) => status.lastSuccessAt);
-    const issues = rows.filter(({ status }) => status.availability !== 'available');
+    const issues = rows.filter(hasSourceIssue);
     const summary = (needsImport ? rows : issues)
       .map(({ label, description }) => `${label} · ${description}`).join('  |  ');
     treeView.message = needsImport
@@ -165,7 +160,7 @@ export async function activate(context: vscode.ExtensionContext) {
       for (const [threadId, panel] of panels) {
         const details = buildThreadDetails(state, threadId);
         if (details) {
-          renderThreadDetails(panel, details);
+          renderThreadDetails(panel, details, sources);
         } else {
           panel.dispose();
         }
@@ -229,7 +224,7 @@ export async function activate(context: vscode.ExtensionContext) {
   async function copyRecap(threadId: string) {
     const details = buildThreadDetails(stateManager.getState(), threadId);
     if (details) {
-      await vscode.env.clipboard.writeText(buildResumeText(details));
+      await vscode.env.clipboard.writeText(buildResumeText(details, sources));
       void vscode.window.showInformationMessage('Thread recap copied.');
     }
   }
@@ -270,7 +265,7 @@ export async function activate(context: vscode.ExtensionContext) {
           .catch(() => panel.webview.postMessage({ command: 'saveFailed' }));
       }
     });
-    renderThreadDetails(panel, details);
+    renderThreadDetails(panel, details, sources);
   }
 
   function showOutput(lines: string[]) {
@@ -280,7 +275,7 @@ export async function activate(context: vscode.ExtensionContext) {
   }
 
   async function diagnosticReport() {
-    observedSources = await checkSources();
+    observedSources = await sources.probe();
     updateStatus();
     const state = stateManager.getState();
     const events = await readRecordedEvents(dataDir);
@@ -308,29 +303,15 @@ export async function activate(context: vscode.ExtensionContext) {
   async function refresh() {
     const { skipped, imported } = await changeState(async () => {
       await configureScorer(stateManager, dataDir);
-      observedSources = await checkSources();
-      async function read(source: ChatSource, load: () => LocalHistory | Promise<LocalHistory>): Promise<LocalHistory> {
-        const observed = observedSources[source];
-        if (observed.availability !== 'available') {
-          return { chats: [], availability: observed.availability, status: observed.detail };
-        }
-        try {
-          return await load();
-        } catch {
-          return { chats: [], availability: 'error', status: `Could not read ${sourceLabel(source)} history.` };
-        }
-      }
-      const [cursor, claude] = await Promise.all([
-        read('cursor', () => readCursorHistory(dataDir)),
-        read('claude', readClaudeHistory),
-      ]);
-      return stateManager.refreshFromEvents(cursor, claude);
+      observedSources = await sources.probe();
+      const histories = await sources.read(observedSources);
+      return stateManager.refreshFromEvents(histories);
     });
     const skippedMessage = skipped
       ? ` ${skipped} unreconciled chat draft${skipped === 1 ? '' : 's'} skipped.`
       : '';
     const count = imported === 1 ? '1 chat added.' : `${imported} chats added.`;
-    const problems = sourceRows().filter(({ status }) => status.availability !== 'available');
+    const problems = sourceRows().filter(hasSourceIssue);
     if (problems.length) {
       const names = problems.map(({ label, description }) => `${label} · ${description}`).join(', ');
       void vscode.window.showWarningMessage(
@@ -346,7 +327,7 @@ export async function activate(context: vscode.ExtensionContext) {
     refresh,
   ));
   register('historySources', async () => {
-    observedSources = await checkSources();
+    observedSources = await sources.probe();
     updateStatus();
     const selected = await vscode.window.showQuickPick(
       [{ label: '$(refresh) Refresh Local History', refresh: true }, ...sourceRows().map((row) => ({ ...row, refresh: false }))],
@@ -386,7 +367,7 @@ export async function activate(context: vscode.ExtensionContext) {
       const selected = await vscode.window.showQuickPick(
         originals.map((session) => {
           const original = getOriginalChat(session);
-          return { label: original?.title ?? session.titleCandidate, description: sourceLabel(original?.source), detail: session.lastEventAt, sessionId: session.sessionId };
+          return { label: original?.title ?? session.titleCandidate, description: sources.label(original?.source), detail: session.lastEventAt, sessionId: session.sessionId };
         }),
         { placeHolder: 'Choose an original conversation', matchOnDescription: true },
       );
@@ -399,44 +380,15 @@ export async function activate(context: vscode.ExtensionContext) {
       ? sessions.find((session) => session.sessionId === sessionId)
       : originals[0];
     const original = sourceSession && getOriginalChat(sourceSession);
-    try {
-      const link = claudeSessionLink(original);
-      if (link && (await vscode.env.openExternal(vscode.Uri.parse(link)))) {
-        return;
-      }
-      if (original?.source === 'cursor' && CHAT_UUID.test(original.id)) {
-        const roots = original.root
-          ? [original.root]
-          : stateManager
-              .getState()
-              .projects.filter((project) => sourceSession?.projectIds.includes(project.projectId))
-              .flatMap((project) => project.roots);
-        const openRoots = new Set(currentWorkspaceRoots().map(projectRootKey));
-        const inSourceWorkspace = roots.length
-          ? roots.some((root) => openRoots.has(projectRootKey(root)))
-          : openRoots.size === 0;
-        if (!inSourceWorkspace) {
-          openDetails(thread.threadId);
-          void vscode.window.showInformationMessage(
-            'Open the original from its Cursor workspace. Atlas details and Copy Recap are available here.',
-          );
-          return;
-        }
-        if ((await vscode.commands.getCommands(true)).includes('composer.openComposer')) {
-          await vscode.commands.executeCommand('composer.openComposer', original.id, {
-            openInNewTab: true,
-          });
-          return;
-        }
-      }
-    } catch {
-      // The source app or its open command may be unavailable.
-    }
+    const result = original && sourceSession ? await sources.open(original, sourceSession) : 'unavailable';
+    if (result === 'opened') {return;}
+
     openDetails(thread.threadId);
     void vscode.window.showInformationMessage(
-      original
-        ? `${sourceLabel(original.source)} could not open the original here. Atlas details and Copy Recap are available.`
-        : 'This thread has an Atlas archive record. Atlas details and Copy Recap are available.',
+      typeof result === 'object' ? result.message
+        : original
+          ? `${sources.label(original.source)} could not open the original here. Atlas details and Copy Recap are available.`
+          : 'This thread has an Atlas archive record. Atlas details and Copy Recap are available.',
     );
   }
   register('openOriginal', openOriginal);
@@ -485,7 +437,7 @@ export async function activate(context: vscode.ExtensionContext) {
         const original = getOriginalChat(session);
         return {
           label: original?.title ?? session.titleCandidate,
-          description: sourceLabel(original?.source),
+          description: sources.label(original?.source),
           detail: [threads.get(session.threadId ?? ''), new Date(session.lastEventAt).toLocaleString()].filter(Boolean).join(' · '),
           sessionId: session.sessionId,
         };

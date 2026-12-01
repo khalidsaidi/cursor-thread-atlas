@@ -14,8 +14,8 @@ import type {
   UserActionType,
   WorkNotes,
 } from './types';
-import { createEmptyPlan, getOriginalChat, hasSavedWork, isManuallyEmptyThread, isPlaceholderChatTitle, legacyHistorySuccess } from './types';
-import type { LocalHistory } from './cursorHistory';
+import { createEmptyPlan, getOriginalChat, hasSavedWork, isManuallyEmptyThread, isPlaceholderChatTitle, lastHistorySuccess } from './types';
+import type { HistoriesBySource } from '../sources/registry';
 import type { NormalizedHookEvent } from './hookTypes';
 import { progressExcerpt } from './progressExcerpt';
 
@@ -983,7 +983,7 @@ export class AtlasStateManager {
     this.learnedScorer = scorer;
   }
 
-  async refreshFromEvents(cursorHistory?: LocalHistory, claudeHistory?: LocalHistory) {
+  async refreshFromEvents(histories: HistoriesBySource = {}) {
     this.baselineConfig = await loadBaselineConfig(this.dataDir);
     const drafts = buildSessionDrafts(await readRecordedEvents(this.dataDir))
       .filter((draft) => draft.confirmedChat);
@@ -1018,7 +1018,7 @@ export class AtlasStateManager {
       return info.projectId;
     }
 
-    const nativeIds = new Set(cursorHistory?.chats.map((chat) => chat.id));
+    const nativeIds = new Set(histories.cursor?.chats.map((chat) => chat.id));
     for (const { draft, existing } of accepted) {
       if (!existing && nativeIds.has(draft.conversationId)) {
         continue;
@@ -1132,7 +1132,9 @@ export class AtlasStateManager {
     }
 
     let imported = 0;
-    const chats = [...(cursorHistory?.chats ?? []), ...(claudeHistory?.chats ?? [])];
+    const chats = Object.entries(histories).flatMap(([source, history]) =>
+      (history?.chats ?? []).map((chat) => ({ ...chat, source })),
+    );
     const sessionsByConversation = new Map<string, Session>();
     for (const session of sessions.values()) {
       const original = getOriginalChat(session);
@@ -1144,7 +1146,7 @@ export class AtlasStateManager {
     }
     let manuallyNamed: Set<string> | undefined;
     for (const chat of chats) {
-      const source = chat.source ?? 'cursor';
+      const { source } = chat;
       const key = `${source}:${chat.id}`;
       const existing = sessionsByConversation.get(key);
       const assigned = existing?.threadId ? threads.get(existing.threadId) : undefined;
@@ -1168,6 +1170,7 @@ export class AtlasStateManager {
           title: chat.title,
           root: chat.root ?? existing?.originalChat?.root,
           cliSessionId: chat.cliSessionId ?? existing?.originalChat?.cliSessionId,
+          metadata: chat.metadata ?? existing?.originalChat?.metadata,
         },
         threadId,
         projectIds: [...projectIds],
@@ -1203,15 +1206,12 @@ export class AtlasStateManager {
         }
       }
     }
-    for (const [source, history] of [['cursor', cursorHistory], ['claude', claudeHistory]] as const) {
+    for (const [source, history] of Object.entries(histories)) {
       if (!history) {
         continue;
       }
       const availability = history.availability ?? 'available';
-      const legacy = source === 'cursor' ? this.index.cursorHistoryStatus : this.index.claudeHistoryStatus;
-      const lastSuccessAt = availability === 'available'
-        ? timestamp
-        : this.index.historySources?.[source]?.lastSuccessAt ?? legacyHistorySuccess(legacy, this.index.lastIngestedAt);
+      const lastSuccessAt = availability === 'available' ? timestamp : lastHistorySuccess(this.index, source);
       this.index.historySources = {
         ...this.index.historySources,
         [source]: { availability, detail: history.status, lastSuccessAt },

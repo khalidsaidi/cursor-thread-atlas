@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import type { LocalHistory } from './cursorHistory';
+import type { LocalHistory } from '../sources/registry';
 import { workspaceRoot } from './cursorHistory';
 import { progressExcerpt } from './progressExcerpt';
 import { CHAT_UUID, CLAUDE_DESKTOP_ID, type ChatEvidence, type HistoryStatus } from './types';
@@ -166,7 +166,6 @@ export async function readClaudeHistory(): Promise<LocalHistory> {
               continue;
             }
             chats.push({
-              source: 'claude',
               id,
               cliSessionId: session.cliSessionId,
               title: session.title.trim(),
