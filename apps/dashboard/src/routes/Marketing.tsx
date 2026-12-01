@@ -59,8 +59,8 @@ export default function Marketing() {
             <a href={walkthrough} aria-label="View the full-size Thread Atlas screenshot">
               <img
                 src={walkthrough}
-                width="1160"
-                height="680"
+                width="1296"
+                height="683"
                 alt="Thread Atlas showing three threads under sample-app and the saved decisions, next action, and linked conversations for Fix CSV export."
               />
             </a>
