@@ -41,12 +41,12 @@ export default function Marketing() {
             CURSOR EXTENSION <span /> v{__ATLAS_VERSION__}
           </p>
           <h1 id="hero-title">
-            Pick up where
-            <br className="atlas-hero-break" /> you left off.
+            Find your thread.
+            <br className="atlas-hero-break" /> Pick up the work.
           </h1>
           <p className="atlas-lede">
-            Link conversations across Cursor, Claude Code, Codex, and Grok Build. Save the decision
-            and next action and return to the original chat whenever you need it.
+            Organize project work into threads across Cursor, Claude Code, Codex, and Grok Build.
+            Each thread keeps its conversations, decisions, and next actions.
           </p>
           <div className="atlas-actions">
             <DownloadLink />
@@ -59,30 +59,35 @@ export default function Marketing() {
             <a href={walkthrough} aria-label="View the full-size Thread Atlas screenshot">
               <img
                 src={walkthrough}
-                width="900"
+                width="1160"
                 height="680"
-                alt="Thread Atlas detail view showing the CSV export fix, its saved decision and next action, and the two linked sessions."
+                alt="Thread Atlas showing three project threads and the saved decisions, next action, and linked conversations for Fix CSV export."
               />
             </a>
-            <figcaption>Thread Atlas detail view with sample data.</figcaption>
+            <figcaption>Thread Atlas with sample project threads.</figcaption>
           </figure>
         </section>
 
         <section id="workflow" className="atlas-section atlas-wrap">
           <div className="atlas-section-intro">
             <h2>
-              Two conversations.
+              A thread for each
               <br />
-              One piece of work.
+              piece of work.
             </h2>
-            <p>A Cursor chat traces a CSV export bug. A Claude Code chat reviews the fix.</p>
+            <p>
+              The sample project has three threads, <strong>Fix CSV export</strong>,{' '}
+              <strong>Add a download preview</strong>, and <strong>Update empty-state copy</strong>.
+              Open the thread you’re working on to see its context.
+            </p>
           </div>
           <ol className="atlas-workflow">
             <li>
-              <h3>Link both conversations</h3>
+              <h3>Group related conversations</h3>
               <p>
                 Choose <strong>Open Thread Details</strong>, then <strong>Link Conversation</strong>
-                . Keep both under <strong>Fix CSV export</strong>.
+                . Group the Cursor investigation and Claude Code review under{' '}
+                <strong>Fix CSV export</strong>.
               </p>
             </li>
             <li>
@@ -95,7 +100,7 @@ export default function Marketing() {
             <li>
               <h3>Resume or hand off</h3>
               <p>
-                Find the work in <strong>Search</strong> and reopen either original from{' '}
+                Find the thread in <strong>Search</strong> and reopen either original from{' '}
                 <strong>Sessions</strong>. <strong>Copy Recap</strong> carries saved notes and
                 source references into a fresh chat.
               </p>

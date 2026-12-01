@@ -8,7 +8,7 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [0.0.58]
 
-- Update the getting-started example and walkthrough image to show how to resume a piece of work in Thread Atlas.
+- Update the guide and walkthrough to show how to find and resume one of several project threads.
 
 ## [0.0.57]
 

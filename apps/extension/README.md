@@ -1,12 +1,16 @@
 # Cursor Thread Atlas
 
-**Pick up project work across Cursor, Claude Code, Codex, and Grok Build.** Bring related conversations together, keep track of what you decided, and return to the exact session you need.
+Organize project work into threads across Cursor, Claude Code, Codex, and Grok Build. Each thread keeps the conversations, decisions, and next actions for one piece of work.
 
-Link a Cursor chat that traces a CSV export bug with a Claude Code chat that reviews the fix. Name the work **Fix CSV export**, save the decision to use the existing CSV writer, and record the next test for fields containing commas and newlines. Open either original when you return, or copy a recap into a fresh chat.
+## Find your thread and pick up the work
 
-![Thread Atlas detail view showing the CSV export fix, its saved decision and next action, and the two linked sessions.](resources/thread-atlas-walkthrough.png)
+The sample project has three threads, **Fix CSV export**, **Add a download preview**, and **Update empty-state copy**. Open **Fix CSV export** to see the Cursor investigation, the Claude Code review, and the saved decision and next test.
 
-_Thread Atlas detail view with sample data._
+Use **Search** to find a thread by title. Reopen an original conversation from **Sessions**, or use **Copy Recap** to carry that thread’s context into a fresh chat.
+
+![Thread Atlas showing three project threads and the saved decisions, next action, and linked conversations for Fix CSV export.](resources/thread-atlas-walkthrough.png)
+
+_Thread Atlas with sample project threads._
 
 ## Get started
 
