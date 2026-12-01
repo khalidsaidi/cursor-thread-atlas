@@ -15,6 +15,8 @@ The Goal Guardian documentation review linked a Cursor commit review with a Clau
 - See which history sources Atlas can read and when each last refreshed successfully. If a source becomes unavailable, its saved sessions stay in the archive.
 - Return to your current project and recently updated active work from the sidebar.
 
+The v0.0.56 VSIX passed [native package checks](https://github.com/khalidsaidi/cursor-thread-atlas/actions/runs/46549015822) on Windows x64 and ARM64, macOS Intel and Apple silicon, and Linux x64 and ARM64.
+
 ## [0.0.55]
 
 - Explain where history comes from on first launch and link to source diagnostics.

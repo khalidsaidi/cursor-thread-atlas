@@ -14,6 +14,8 @@ The **Sessions** section keeps both originals available. **Copy Recap** gives a 
 - The sidebar brings the current workspace and active work forward. **Search** shows the project and source for original conversations.
 - Refresh keeps your saved work and assignments. If a refresh stops before saving, reopening Atlas loads the last committed archive.
 
+The v0.0.56 VSIX passed [native package checks](https://github.com/khalidsaidi/cursor-thread-atlas/actions/runs/46549015822) on Windows x64 and ARM64, macOS Intel and Apple silicon, and Linux x64 and ARM64.
+
 Install the VSIX in Cursor with **Extensions: Install from VSIX…**. Open **Thread Atlas**, choose **History Sources**, then select **Refresh Local History**. Claude Code import supports Desktop on Windows, including its WSL sessions.
 
 [Earlier extension changes](https://github.com/khalidsaidi/cursor-thread-atlas/blob/main/apps/extension/CHANGELOG.md) · [Support](https://github.com/khalidsaidi/cursor-thread-atlas/issues)

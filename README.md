@@ -19,6 +19,19 @@ _Thread Atlas v0.0.56 with sample data based on the Goal Guardian walkthrough._
 3. Open **Thread Atlas** in the Activity Bar. In **History Sources**, check what Atlas found and choose **Refresh Local History** to import completed conversations.
 4. Expand the current project or use **Search**. Right-click a conversation and choose **Open Thread Details**, then **Link Conversation** and **Edit Work**.
 
+## Verified platforms for v0.0.56
+
+| Cursor extension host | Target         |
+| --------------------- | -------------- |
+| Windows x64           | `win32-x64`    |
+| Windows ARM64         | `win32-arm64`  |
+| macOS Intel           | `darwin-x64`   |
+| macOS Apple silicon   | `darwin-arm64` |
+| Linux x64             | `linux-x64`    |
+| Linux ARM64           | `linux-arm64`  |
+
+The [reviewed v0.0.56 VSIX](https://github.com/khalidsaidi/cursor-thread-atlas/releases/tag/v0.0.56) passed [native package checks](https://github.com/khalidsaidi/cursor-thread-atlas/actions/runs/46549015822) on all six hosts. Use that download for any of the listed platforms. Claude Code Desktop history import runs in the Windows extension host, including when it reads sessions from WSL.
+
 ## History sources and local data
 
 | Source                         | Available history                                                                                                              |
