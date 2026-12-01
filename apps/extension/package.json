@@ -1,34 +1,40 @@
 {
   "name": "cursor-thread-atlas",
   "displayName": "Cursor Thread Atlas",
-  "description": "Threads across projects for Cursor",
-  "version": "0.0.50",
+  "description": "Link Cursor and Claude Code conversations by project, save decisions, and pick up where you left off.",
+  "version": "0.0.56",
+  "icon": "resources/thread-atlas.png",
+  "keywords": ["chat history", "claude code", "cursor", "handoff"],
   "publisher": "khalidsaidi",
   "repository": {
     "type": "git",
     "url": "https://github.com/khalidsaidi/cursor-thread-atlas",
     "directory": "apps/extension"
   },
+  "bugs": {
+    "url": "https://github.com/khalidsaidi/cursor-thread-atlas/issues"
+  },
   "engines": {
     "vscode": "^1.105.0"
   },
+  "extensionKind": [
+    "ui",
+    "workspace"
+  ],
   "categories": [
     "Other"
   ],
   "activationEvents": [
-    "onStartupFinished",
     "onView:threadAtlasView",
-    "onCommand:threadAtlas.hello",
-    "onCommand:threadAtlas.installHooks",
-    "onCommand:threadAtlas.uninstallHooks",
     "onCommand:threadAtlas.openAuditLog",
     "onCommand:threadAtlas.refresh",
     "onCommand:threadAtlas.restartCursor",
     "onCommand:threadAtlas.openPrivacy",
     "onCommand:threadAtlas.verifySetup",
-    "onCommand:threadAtlas.simulateHooks",
     "onCommand:threadAtlas.openThreads",
     "onCommand:threadAtlas.openThreadDetails",
+    "onCommand:threadAtlas.openOriginal",
+    "onCommand:threadAtlas.manageHiddenProjects",
     "onCommand:threadAtlas.openSessionDetails",
     "onCommand:threadAtlas.resumeThread",
     "onCommand:threadAtlas.moveSession",
@@ -48,12 +54,10 @@
     "onCommand:threadAtlas.viewCandidateModel",
     "onCommand:threadAtlas.activateCandidateModel",
     "onCommand:threadAtlas.discardCandidateModel",
-    "onCommand:threadAtlas.selfCheck",
     "onCommand:threadAtlas.diagnosticReport",
-    "onCommand:threadAtlas.openHooksLog",
-    "onCommand:threadAtlas.forceHookTest",
-    "onCommand:threadAtlas.installDebugHooks",
-    "onCommand:threadAtlas.cleanUninstall"
+    "onCommand:threadAtlas.historySources",
+    "onCommand:threadAtlas.linkConversation",
+    "onCommand:threadAtlas.search"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -76,24 +80,13 @@
     },
     "commands": [
       {
-        "command": "threadAtlas.hello",
-        "title": "Thread Atlas: Hello"
-      },
-      {
-        "command": "threadAtlas.installHooks",
-        "title": "Thread Atlas: Install Hooks (Global)"
-      },
-      {
-        "command": "threadAtlas.uninstallHooks",
-        "title": "Thread Atlas: Uninstall Hooks"
-      },
-      {
         "command": "threadAtlas.openAuditLog",
         "title": "Thread Atlas: Open Audit Log"
       },
       {
         "command": "threadAtlas.refresh",
-        "title": "Thread Atlas: Refresh"
+        "title": "Thread Atlas: Refresh",
+        "icon": "$(refresh)"
       },
       {
         "command": "threadAtlas.restartCursor",
@@ -108,12 +101,20 @@
         "title": "Thread Atlas: Verify Setup"
       },
       {
-        "command": "threadAtlas.simulateHooks",
-        "title": "Thread Atlas: Simulate Hook Payloads"
-      },
-      {
         "command": "threadAtlas.openThreads",
         "title": "Thread Atlas: Open Threads"
+      },
+      {
+        "command": "threadAtlas.openOriginal",
+        "title": "Thread Atlas: Open Conversation"
+      },
+      {
+        "command": "threadAtlas.manageHiddenProjects",
+        "title": "Thread Atlas: Manage Hidden Projects"
+      },
+      {
+        "command": "threadAtlas.hideProject",
+        "title": "Thread Atlas: Hide Project"
       },
       {
         "command": "threadAtlas.openThreadDetails",
@@ -125,11 +126,16 @@
       },
       {
         "command": "threadAtlas.resumeThread",
-        "title": "Thread Atlas: Resume Thread (Copy Recap)"
+        "title": "Thread Atlas: Copy Recap",
+        "icon": "$(copy)"
       },
       {
         "command": "threadAtlas.moveSession",
         "title": "Thread Atlas: Move Session"
+      },
+      {
+        "command": "threadAtlas.linkConversation",
+        "title": "Thread Atlas: Link Conversation"
       },
       {
         "command": "threadAtlas.mergeThreads",
@@ -196,66 +202,31 @@
         "title": "Thread Atlas: Discard Candidate Model"
       },
       {
-        "command": "threadAtlas.selfCheck",
-        "title": "Thread Atlas: Self Check"
-      },
-      {
         "command": "threadAtlas.diagnosticReport",
         "title": "Thread Atlas: Diagnostic Report"
       },
       {
-        "command": "threadAtlas.openHooksLog",
-        "title": "Thread Atlas: Open Hooks Log"
+        "command": "threadAtlas.historySources",
+        "title": "Thread Atlas: History Sources",
+        "icon": "$(database)"
       },
       {
-        "command": "threadAtlas.showHooksServiceActivity",
-        "title": "Thread Atlas: Hooks Service Activity"
-      },
-      {
-        "command": "threadAtlas.promptCaptureProbe",
-        "title": "Thread Atlas: Prompt Capture Probe"
-      },
-      {
-        "command": "threadAtlas.forceHookTest",
-        "title": "Thread Atlas: Force Hook Test (Simulate Hooks)"
-      },
-      {
-        "command": "threadAtlas.installDebugHooks",
-        "title": "Thread Atlas: Install Debug Hooks (Echo)"
-      },
-      {
-        "command": "threadAtlas.cleanUninstall",
-        "title": "Thread Atlas: Clean Uninstall (Remove Hooks + Data)"
+        "command": "threadAtlas.search",
+        "title": "Thread Atlas: Search",
+        "icon": "$(search)"
       }
     ],
     "menus": {
-      "commandPalette": [
-        {
-          "command": "threadAtlas.simulateHooks",
-          "when": "threadAtlas.devMode"
-        },
-        {
-          "command": "threadAtlas.selfCheck",
-          "when": "threadAtlas.devMode"
-        },
-        {
-          "command": "threadAtlas.forceHookTest",
-          "when": "threadAtlas.devMode"
-        },
-        {
-          "command": "threadAtlas.installDebugHooks",
-          "when": "threadAtlas.devMode"
-        },
-        {
-          "command": "threadAtlas.openHooksLog",
-          "when": "threadAtlas.devMode"
-        },
-        {
-          "command": "threadAtlas.showHooksServiceActivity",
-          "when": "threadAtlas.devMode"
-        }
-      ],
       "view/item/context": [
+        {
+          "command": "threadAtlas.hideProject",
+          "when": "view == threadAtlasView && viewItem == threadAtlas.project"
+        },
+        {
+          "command": "threadAtlas.openOriginal",
+          "when": "view == threadAtlasView && viewItem == threadAtlas.thread",
+          "group": "navigation@1"
+        },
         {
           "command": "threadAtlas.openThreadDetails",
           "when": "view == threadAtlasView && viewItem == threadAtlas.thread",
@@ -307,14 +278,31 @@
           "group": "4_manage"
         },
         {
-          "command": "threadAtlas.moveSession",
-          "when": "view == threadAtlasView && viewItem == threadAtlas.session",
-          "group": "4_manage"
+          "command": "threadAtlas.linkConversation",
+          "when": "view == threadAtlasView && viewItem == threadAtlas.thread",
+          "group": "4_manage@1"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "threadAtlas.manageHiddenProjects",
+          "when": "view == threadAtlasView",
+          "group": "options"
         },
         {
-          "command": "threadAtlas.openSessionDetails",
-          "when": "view == threadAtlasView && viewItem == threadAtlas.session",
-          "group": "navigation"
+          "command": "threadAtlas.search",
+          "when": "view == threadAtlasView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "threadAtlas.refresh",
+          "when": "view == threadAtlasView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "threadAtlas.historySources",
+          "when": "view == threadAtlasView",
+          "group": "navigation@3"
         }
       ]
     },
@@ -334,39 +322,26 @@
           "type": "boolean",
           "default": false,
           "description": "Prevent replacing the current learned model until unlocked."
-        },
-        "threadAtlas.redaction.extraPatterns": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": [],
-          "description": "Additional regex patterns to redact from stored events and diagnostics."
-        },
-        "threadAtlas.redaction.truncationLength": {
-          "type": "number",
-          "default": 4000,
-          "description": "Maximum characters to store or display before truncation."
-        },
-        "threadAtlas.install.autoPurgeOldVersions": {
-          "type": "boolean",
-          "default": true,
-          "description": "Automatically delete older Thread Atlas extension installs on startup."
         }
       }
-    }
+    },
+    "viewsWelcome": [
+      {
+        "view": "threadAtlasView",
+        "contents": "Bring in completed chats from local Cursor and Claude Code history. Thread Atlas keeps a local archive.\n[Refresh local history](command:threadAtlas.refresh)\n[History Sources](command:threadAtlas.historySources)"
+      }
+    ]
   },
   "scripts": {
     "vscode:prepublish": "pnpm run package",
     "build": "pnpm run compile",
-    "prepare:hook-runner": "pnpm -C ../../packages/hooks-runner run build && node scripts/copy-hook-runner.cjs",
     "build-info": "node scripts/write-build-info.cjs",
-    "compile": "pnpm run build-info && pnpm run prepare:hook-runner && pnpm run check-types && pnpm run lint && node esbuild.js && node scripts/copy-sql-wasm.cjs",
+    "compile": "pnpm run build-info && pnpm run check-types && pnpm run lint && node esbuild.js",
     "watch": "npm-run-all -p watch:*",
     "watch:esbuild": "node esbuild.js --watch",
     "watch:tsc": "tsc --noEmit --watch --project tsconfig.json",
-    "package": "pnpm run build-info && pnpm run prepare:hook-runner && pnpm run check-types && pnpm run lint && node esbuild.js --production && node scripts/copy-sql-wasm.cjs",
-    "package:vsix": "pnpm run package && node -e \"require('fs').mkdirSync('dist',{recursive:true})\" && pnpm dlx @vscode/vsce package --no-dependencies --out dist/cursor-thread-atlas.vsix && node -e \"console.log('VSIX: '+require('path').join(process.cwd(),'dist','cursor-thread-atlas.vsix'))\"",
+    "package": "pnpm run build-info && pnpm run check-types && pnpm run lint && node esbuild.js --production",
+    "package:vsix": "pnpm run package && node -e \"require('fs').mkdirSync('dist',{recursive:true})\" && pnpm dlx @vscode/vsce package --no-dependencies --baseImagesUrl https://raw.githubusercontent.com/khalidsaidi/cursor-thread-atlas/main/apps/extension --out dist/cursor-thread-atlas.vsix && node -e \"console.log('VSIX: '+require('path').join(process.cwd(),'dist','cursor-thread-atlas.vsix'))\"",
     "compile-tests": "tsc -p . --outDir out",
     "watch-tests": "tsc -p . -w --outDir out",
     "pretest": "pnpm run compile-tests && pnpm run compile && pnpm run lint",
@@ -388,8 +363,5 @@
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.52.0",
     "vitest": "^2.1.9"
-  },
-  "dependencies": {
-    "sql.js": "^1.13.0"
   }
 }

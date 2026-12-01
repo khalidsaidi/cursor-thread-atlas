@@ -5,15 +5,19 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type {
   AtlasState,
+  ChatEvidence,
   Project,
   Session,
   Thread,
   ThreadStatus,
   UserAction,
   UserActionType,
+  WorkNotes,
 } from './types';
-import { createEmptyPlan } from './types';
+import { createEmptyPlan, getOriginalChat, hasSavedWork, isManuallyEmptyThread, isPlaceholderChatTitle, legacyHistorySuccess } from './types';
+import type { LocalHistory } from './cursorHistory';
 import type { NormalizedHookEvent } from './hookTypes';
+import { progressExcerpt } from './progressExcerpt';
 
 const execFileAsync = promisify(execFile);
 
@@ -98,6 +102,16 @@ type IndexState = {
   updatedAt: string;
   activeThreadId?: string;
   lastIngestedAt?: string;
+  cursorHistoryStatus?: string;
+  claudeHistoryStatus?: string;
+  historySources?: AtlasState['historySources'];
+};
+
+type SavedSnapshot = {
+  projects: Project[];
+  sessions: Session[];
+  threads: Thread[];
+  index: IndexState;
 };
 
 type SessionDraft = {
@@ -105,6 +119,8 @@ type SessionDraft = {
   conversationId: string;
   startedAt: string;
   lastEventAt: string;
+  startsWithPrompt: boolean;
+  confirmedChat?: ChatEvidence;
   promptTexts: string[];
   responseTexts: string[];
   touchedFiles: Set<string>;
@@ -151,6 +167,7 @@ type BaselineConfig = {
 
 type StateFiles = {
   stateDir: string;
+  snapshotPath: string;
   threadsPath: string;
   sessionsPath: string;
   projectsPath: string;
@@ -162,6 +179,7 @@ function getStateFiles(dataDir: string): StateFiles {
   const stateDir = path.join(dataDir, 'state');
   return {
     stateDir,
+    snapshotPath: path.join(stateDir, 'snapshot.json'),
     threadsPath: path.join(stateDir, 'threads.json'),
     sessionsPath: path.join(stateDir, 'sessions.json'),
     projectsPath: path.join(stateDir, 'projects.json'),
@@ -198,23 +216,56 @@ function getModelFiles(dataDir: string): ModelFiles {
   };
 }
 
-async function readJsonFile<T>(filePath: string, fallback: T): Promise<T> {
+async function readOptionalFile(filePath: string): Promise<string | undefined> {
   try {
-    const raw = await fs.readFile(filePath, 'utf8');
-    return JSON.parse(raw) as T;
+    return await fs.readFile(filePath, 'utf8');
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') {
-      return fallback;
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw error;
     }
-    // If a file exists but is empty/partial, treat as missing instead of crashing activation.
-    return fallback;
   }
 }
 
-async function writeJsonFile<T>(filePath: string, value: T) {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.writeFile(filePath, JSON.stringify(value, null, 2), 'utf8');
+function parseSavedFile<T>(filePath: string, raw: string, valid: (value: unknown) => boolean): T {
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (valid(value)) {
+      return value as T;
+    }
+  } catch {
+    // Report the affected file without displaying its contents.
+  }
+  throw new Error(`Unable to read the saved archive (${path.basename(filePath)}). Keep this file for recovery.`);
+}
+
+async function readLegacyFile<T>(
+  filePath: string,
+  fallback: T,
+  valid: (value: unknown) => boolean,
+): Promise<T> {
+  const raw = await readOptionalFile(filePath);
+  return raw === undefined ? fallback : parseSavedFile<T>(filePath, raw, valid);
+}
+
+function isSavedIndex(value: unknown): value is IndexState {
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+  const index = value as Partial<IndexState>;
+  return index.version === STATE_VERSION && typeof index.updatedAt === 'string';
+}
+
+function isSavedSnapshot(value: unknown): value is SavedSnapshot {
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+  const snapshot = value as Partial<SavedSnapshot>;
+  return (
+    Array.isArray(snapshot.projects) &&
+    Array.isArray(snapshot.sessions) &&
+    Array.isArray(snapshot.threads) &&
+    isSavedIndex(snapshot.index)
+  );
 }
 
 async function loadBaselineConfig(dataDir: string): Promise<BaselineConfig> {
@@ -242,16 +293,12 @@ async function loadBaselineConfig(dataDir: string): Promise<BaselineConfig> {
         ...(parsed.linkGate ?? {}),
       },
     };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      // fall back to defaults if invalid
-    }
-    await writeJsonFile(baselinePath, DEFAULT_BASELINE_CONFIG);
+  } catch {
     return DEFAULT_BASELINE_CONFIG;
   }
 }
 
-async function readEvents(dataDir: string): Promise<NormalizedHookEvent[]> {
+export async function readRecordedEvents(dataDir: string): Promise<NormalizedHookEvent[]> {
   const threadsDir = path.join(dataDir, 'threads');
   try {
     const entries = await fs.readdir(threadsDir, { withFileTypes: true });
@@ -266,11 +313,10 @@ async function readEvents(dataDir: string): Promise<NormalizedHookEvent[]> {
         const lines = raw.split('\n').filter((line) => line.trim().length > 0);
         for (const line of lines) {
           try {
-            const parsed = JSON.parse(line) as NormalizedHookEvent;
-            if (isInternalEvent(parsed)) {
-              continue;
+            const event = JSON.parse(line) as NormalizedHookEvent | null;
+            if (event && typeof event.hook_event_name === 'string' && !isInternalEvent(event)) {
+              events.push(event);
             }
-            events.push(parsed);
           } catch {
             continue;
           }
@@ -296,6 +342,26 @@ async function appendScoreDebug(
 async function appendTrainingAction(dataDir: string, action: UserAction) {
   const { actionsPath } = getTrainingFiles(dataDir);
   await appendJsonLine(actionsPath, action as Record<string, unknown>);
+}
+
+async function readManuallyNamedThreads(dataDir: string): Promise<Set<string>> {
+  const namedThreads = new Set<string>();
+  try {
+    const raw = await fs.readFile(getTrainingFiles(dataDir).actionsPath, 'utf8');
+    for (const line of raw.split('\n').filter(Boolean)) {
+      try {
+        const action = JSON.parse(line) as UserAction;
+        if (action?.type === 'RENAME_THREAD' && typeof action.details?.threadId === 'string') {
+          namedThreads.add(action.details.threadId);
+        }
+      } catch {
+        // A partial line has no usable action.
+      }
+    }
+  } catch {
+    // No saved rename actions.
+  }
+  return namedThreads;
 }
 
 async function appendTrainingExample(
@@ -618,6 +684,18 @@ function inferSignalPrompt(event: NormalizedHookEvent): string | null {
   return null;
 }
 
+export function isAmbientConversation(conversationId: string): boolean {
+  return conversationId.startsWith('ambient-');
+}
+
+function isConfirmedChatSession(event: NormalizedHookEvent): boolean {
+  const id = event.conversation_id;
+  return Boolean(id && id !== 'unknown' && !isAmbientConversation(id) &&
+    !/^(force|verify|sim|cli-test|manual|win-test)-/.test(id) &&
+    !isInternalEvent(event) &&
+    (event.hook_event_name === 'beforeSubmitPrompt' || event.hook_event_name === 'afterAgentResponse'));
+}
+
 async function getGitRemote(root: string): Promise<string | undefined> {
   try {
     const { stdout } = await execFileAsync('git', [
@@ -648,6 +726,15 @@ async function resolveProjectInfo(root: string): Promise<ProjectInfo> {
   };
 }
 
+export function projectRootKey(root: string): string {
+  const normalized = root.replace(/\\/g, '/').replace(/\/+$/, '');
+  const wsl = /^\/\/wsl(?:\.localhost|\$)\/([^/]+)(\/.*)$/i.exec(normalized);
+  if (wsl) {
+    return `//wsl.localhost/${wsl[1].toLowerCase()}${wsl[2]}`;
+  }
+  return /^[a-z]:(?:\/|$)|^\/\//i.test(normalized) ? normalized.toLowerCase() : normalized;
+}
+
 function buildSessionDrafts(events: NormalizedHookEvent[]): SessionDraft[] {
   const grouped = new Map<string, NormalizedHookEvent[]>();
   for (const event of events) {
@@ -674,6 +761,7 @@ function buildSessionDrafts(events: NormalizedHookEvent[]): SessionDraft[] {
         conversationId,
         startedAt,
         lastEventAt: startedAt,
+        startsWithPrompt: event.hook_event_name === 'beforeSubmitPrompt',
         promptTexts: [],
         responseTexts: [],
         touchedFiles: new Set<string>(),
@@ -705,6 +793,17 @@ function buildSessionDrafts(events: NormalizedHookEvent[]): SessionDraft[] {
       }
 
       current.lastEventAt = event.ts ?? current.lastEventAt;
+
+      if (isConfirmedChatSession(event)) {
+        current.confirmedChat ??= {};
+        const response = event.response?.text.trim();
+        if (event.hook_event_name === 'afterAgentResponse' && response) {
+          current.confirmedChat.latestResponse = {
+            text: progressExcerpt(response, event.response?.truncated),
+            at: current.lastEventAt,
+          };
+        }
+      }
 
       if (event.prompt?.text) {
         current.promptTexts.push(event.prompt.text);
@@ -744,7 +843,61 @@ function buildSessionDrafts(events: NormalizedHookEvent[]): SessionDraft[] {
   return drafts;
 }
 
+function matchesShiftedSession(draft: SessionDraft, saved: Session): boolean {
+  const savedGenerations = saved.generationIds ?? [];
+  if (draft.generationIds.size && savedGenerations.length) {
+    return savedGenerations.some((id) => draft.generationIds.has(id));
+  }
+  return !draft.startsWithPrompt && draft.startedAt > saved.startedAt &&
+    draft.startedAt <= saved.lastEventAt;
+}
+
+function reconcileDrafts(drafts: SessionDraft[], saved: Map<string, Session>) {
+  const savedByConversation = new Map<string, Session[]>();
+  for (const session of saved.values()) {
+    const group = savedByConversation.get(session.conversationId) ?? [];
+    group.push(session);
+    savedByConversation.set(session.conversationId, group);
+  }
+
+  const exactMatches = new Set(drafts.filter((draft) => saved.has(draft.sessionId)).map((draft) => draft.sessionId));
+  const candidates = new Map<SessionDraft, Session[]>();
+  const claimCounts = new Map<string, number>();
+  for (const draft of drafts) {
+    if (exactMatches.has(draft.sessionId)) {
+      continue;
+    }
+    const matches = (savedByConversation.get(draft.conversationId) ?? [])
+      .filter((session) => matchesShiftedSession(draft, session));
+    candidates.set(draft, matches);
+    for (const match of matches) {
+      claimCounts.set(match.sessionId, (claimCounts.get(match.sessionId) ?? 0) + 1);
+    }
+  }
+
+  const accepted: { draft: SessionDraft; existing?: Session }[] = [];
+  let skipped = 0;
+  for (const draft of drafts) {
+    const exact = saved.get(draft.sessionId);
+    if (exact) {
+      accepted.push({ draft, existing: exact });
+      continue;
+    }
+    const matches = candidates.get(draft) ?? [];
+    const [match] = matches;
+    if (matches.length === 1 && claimCounts.get(match.sessionId) === 1 && !exactMatches.has(match.sessionId)) {
+      accepted.push({ draft, existing: match });
+    } else if (matches.length || (!draft.startsWithPrompt && savedByConversation.has(draft.conversationId))) {
+      skipped += 1;
+    } else {
+      accepted.push({ draft });
+    }
+  }
+  return { accepted, skipped };
+}
+
 export class AtlasStateManager {
+  private savedSnapshot: string | undefined;
   private projects: Project[] = [];
   private sessions: Session[] = [];
   private threads: Thread[] = [];
@@ -766,14 +919,23 @@ export class AtlasStateManager {
 
   async load() {
     const files = getStateFiles(this.dataDir);
-    this.projects = await readJsonFile<Project[]>(files.projectsPath, []);
-    this.sessions = await readJsonFile<Session[]>(files.sessionsPath, []);
-    this.threads = await readJsonFile<Thread[]>(files.threadsPath, []);
-    this.index = await readJsonFile<IndexState>(files.indexPath, {
-      version: STATE_VERSION,
-      updatedAt: new Date().toISOString(),
-    });
-    this.baselineConfig = await loadBaselineConfig(this.dataDir);
+    const raw = await readOptionalFile(files.snapshotPath);
+    const snapshot = raw === undefined
+      ? {
+        projects: await readLegacyFile<Project[]>(files.projectsPath, [], Array.isArray),
+        sessions: await readLegacyFile<Session[]>(files.sessionsPath, [], Array.isArray),
+        threads: await readLegacyFile<Thread[]>(files.threadsPath, [], Array.isArray),
+        index: await readLegacyFile<IndexState>(files.indexPath, {
+          version: STATE_VERSION,
+          updatedAt: new Date().toISOString(),
+        }, isSavedIndex),
+      }
+      : parseSavedFile<SavedSnapshot>(files.snapshotPath, raw, isSavedSnapshot);
+    this.projects = snapshot.projects;
+    this.sessions = snapshot.sessions;
+    this.threads = snapshot.threads;
+    this.index = snapshot.index;
+    this.savedSnapshot = raw;
   }
 
   getState(): AtlasState {
@@ -781,6 +943,10 @@ export class AtlasStateManager {
       version: STATE_VERSION,
       updatedAt: this.index.updatedAt,
       activeThreadId: this.index.activeThreadId,
+      lastIngestedAt: this.index.lastIngestedAt,
+      cursorHistoryStatus: this.index.cursorHistoryStatus,
+      claudeHistoryStatus: this.index.claudeHistoryStatus,
+      historySources: this.index.historySources,
       projects: this.projects,
       sessions: this.sessions,
       threads: this.threads,
@@ -817,275 +983,315 @@ export class AtlasStateManager {
     this.learnedScorer = scorer;
   }
 
-  async refreshFromEvents() {
+  async refreshFromEvents(cursorHistory?: LocalHistory, claudeHistory?: LocalHistory) {
     this.baselineConfig = await loadBaselineConfig(this.dataDir);
-    const events = await readEvents(this.dataDir);
-    const drafts = buildSessionDrafts(events);
+    const drafts = buildSessionDrafts(await readRecordedEvents(this.dataDir))
+      .filter((draft) => draft.confirmedChat);
     const now = new Date();
-
-    const existingSessions = new Map(
-      this.sessions.map((session) => [session.sessionId, session]),
+    const timestamp = now.toISOString();
+    const sessions = new Map(this.sessions.map((session) => [session.sessionId, session]));
+    const projects = new Map(this.projects.map((project) => [project.projectId, project]));
+    const projectIdsByRoot = new Map(
+      this.projects.flatMap((project) => project.roots.map((root) => [projectRootKey(root), project.projectId] as const)),
     );
-    const existingThreads = new Map(
-      this.threads.map((thread) => [thread.threadId, thread]),
-    );
-    const existingProjects = new Map(
-      this.projects.map((project) => [project.projectId, project]),
-    );
+    const threads = new Map(this.threads.map((thread) => [thread.threadId, thread]));
+    const { accepted, skipped } = reconcileDrafts(drafts, sessions);
+    const newSessions: Session[] = [];
 
-    const projectCache = new Map<string, ProjectInfo>();
-
-    const sessions: Session[] = [];
-    for (const draft of drafts) {
-      const existing = existingSessions.get(draft.sessionId);
-      const projectIds: string[] = [];
-      for (const root of draft.workspaceRoots) {
-        if (!projectCache.has(root)) {
-          projectCache.set(root, await resolveProjectInfo(root));
-        }
-        const info = projectCache.get(root);
-        if (!info) {
-          continue;
-        }
-        projectIds.push(info.projectId);
-        const existingProject = existingProjects.get(info.projectId);
-        if (existingProject) {
-          existingProject.lastSeenAt = now.toISOString();
-          if (!existingProject.roots.includes(info.root)) {
-            existingProject.roots.push(info.root);
-          }
-          if (info.gitRemoteUrl) {
-            existingProject.gitRemoteUrl = info.gitRemoteUrl;
-          }
-        } else {
-          existingProjects.set(info.projectId, {
-            projectId: info.projectId,
-            name: info.name,
-            roots: [info.root],
-            gitRemoteUrl: info.gitRemoteUrl,
-            lastSeenAt: now.toISOString(),
-          });
-        }
+    async function projectForRoot(root: string) {
+      const key = projectRootKey(root);
+      const savedId = projectIdsByRoot.get(key);
+      const savedProject = savedId ? projects.get(savedId) : undefined;
+      if (savedProject) {
+        projects.set(savedProject.projectId, { ...savedProject, lastSeenAt: timestamp });
+        return savedProject.projectId;
       }
-
-      const summary = buildSessionSummary(draft);
-      const titleCandidate = buildTitleCandidate(draft);
-      const uniqueProjectIds = Array.from(new Set(projectIds));
-
-      const session: Session = {
-        sessionId: draft.sessionId,
-        conversationId: draft.conversationId,
-        generationIds: Array.from(draft.generationIds),
-        projectIds: uniqueProjectIds,
-        startedAt: draft.startedAt,
-        lastEventAt: draft.lastEventAt,
-        titleCandidate,
-        summary,
-        threadId: existing?.threadId,
-        confidence: existing?.confidence,
-        tags: existing?.tags ?? [],
-        touchedFiles: Array.from(draft.touchedFiles),
-      };
-
-      sessions.push(session);
+      const info = await resolveProjectInfo(root);
+      projectIdsByRoot.set(key, info.projectId);
+      projects.set(info.projectId, {
+        projectId: info.projectId,
+        name: info.name,
+        roots: [info.root],
+        gitRemoteUrl: info.gitRemoteUrl,
+        lastSeenAt: timestamp,
+      });
+      return info.projectId;
     }
 
-    const sessionsById = new Map(sessions.map((session) => [session.sessionId, session]));
-
-    const threads = new Map(existingThreads);
-    const baselineConfig = this.baselineConfig;
-
-    for (const session of sessions) {
-      const previous = existingSessions.get(session.sessionId);
-      let assignedThreadId = session.threadId;
-      if (assignedThreadId && !threads.has(assignedThreadId)) {
-        assignedThreadId = undefined;
+    const nativeIds = new Set(cursorHistory?.chats.map((chat) => chat.id));
+    for (const { draft, existing } of accepted) {
+      if (!existing && nativeIds.has(draft.conversationId)) {
+        continue;
+      }
+      const projectIds = new Set(existing?.projectIds);
+      for (const root of draft.workspaceRoots) {
+        projectIds.add(await projectForRoot(root));
       }
 
+      const recordedResponse = draft.confirmedChat?.latestResponse;
+      const savedResponse = existing?.confirmedChat?.latestResponse;
+      const latestResponse = recordedResponse && (!savedResponse || recordedResponse.at >= savedResponse.at)
+        ? recordedResponse
+        : savedResponse;
+      const lastEventAt = existing && existing.lastEventAt > draft.lastEventAt
+        ? existing.lastEventAt
+        : draft.lastEventAt;
+      const session: Session = {
+        ...existing,
+        sessionId: existing?.sessionId ?? draft.sessionId,
+        conversationId: draft.conversationId,
+        generationIds: [...new Set([...(existing?.generationIds ?? []), ...draft.generationIds])],
+        projectIds: [...projectIds],
+        startedAt: existing?.startedAt ?? draft.startedAt,
+        lastEventAt,
+        titleCandidate: existing?.titleCandidate ?? buildTitleCandidate(draft),
+        summary: existing && draft.lastEventAt < existing.lastEventAt
+          ? existing.summary
+          : latestResponse?.text ?? buildSessionSummary(draft),
+        confirmedChat: latestResponse ? { latestResponse } : {},
+        touchedFiles: [...new Set([...(existing?.touchedFiles ?? []), ...draft.touchedFiles])],
+      };
+      sessions.set(session.sessionId, session);
+      if (!existing) {
+        newSessions.push(session);
+      }
+    }
+
+    const occupiedThreads = new Set([...sessions.values()].map((session) => session.threadId));
+    const chatThreads = new Set([...sessions.values()]
+      .filter((session) => session.confirmedChat)
+      .map((session) => session.threadId));
+    const candidateThreads = new Map([...threads].filter(([id, thread]) =>
+      chatThreads.has(id) || isManuallyEmptyThread(thread, occupiedThreads.has(id)),
+    ));
+
+    for (const session of newSessions) {
       const candidateScores = buildCandidateScores(
         session,
-        threads.values(),
+        candidateThreads.values(),
         now,
-        baselineConfig,
+        this.baselineConfig,
         this.index.activeThreadId,
         this.threadingMode,
         this.learnedScorer,
       );
-
-      const best = candidateScores[0];
-      const second = candidateScores[1];
-      const scoreGap =
-        best && second ? Math.max(0, best.score - second.score) : undefined;
-
-      if (!assignedThreadId) {
-        const linkAllowed = best ? passesLinkGate(best.features, baselineConfig) : false;
-        if (!best || best.score < baselineConfig.threshold || !linkAllowed) {
-          const createdAt = session.startedAt || now.toISOString();
-          const threadId = randomUUID();
-          const plan = createEmptyPlan(now.toISOString());
-          const newThread: Thread = {
-            threadId,
-            title: session.titleCandidate || 'New Thread',
-            summary: session.summary,
-            status: 'active',
-            pinned: false,
-            createdAt,
-            updatedAt: now.toISOString(),
-            lastActivityAt: session.lastEventAt || createdAt,
-            relatedProjects: [...session.projectIds],
-            sessionIds: [],
-            plan,
-            externalLinks: [],
-            recentFiles: [...session.touchedFiles],
-          };
-          threads.set(threadId, newThread);
-          assignedThreadId = threadId;
-        } else {
-          assignedThreadId = best.thread.threadId;
-        }
+      const [best, second] = candidateScores;
+      const scoreGap = best && second ? Math.max(0, best.score - second.score) : undefined;
+      const match = best && best.score >= this.baselineConfig.threshold &&
+        passesLinkGate(best.features, this.baselineConfig) ? best : undefined;
+      let threadId = match?.thread.threadId;
+      if (!threadId) {
+        threadId = randomUUID();
+        const thread: Thread = {
+          threadId,
+          title: session.titleCandidate || 'New Thread',
+          summary: session.summary,
+          status: 'active',
+          pinned: false,
+          createdAt: session.startedAt,
+          updatedAt: timestamp,
+          lastActivityAt: session.lastEventAt,
+          relatedProjects: [...session.projectIds],
+          sessionIds: [],
+          plan: createEmptyPlan(timestamp),
+          externalLinks: [],
+          recentFiles: [...session.touchedFiles],
+        };
+        threads.set(threadId, thread);
+        candidateThreads.set(threadId, thread);
       }
-
-      session.threadId = assignedThreadId;
-      session.assignedThreadId = assignedThreadId;
+      session.threadId = threadId;
+      session.assignedThreadId = threadId;
       session.bestScore = best?.score;
       session.secondBestScore = second?.score;
       session.scoreGap = scoreGap;
       session.confidenceLabel = computeConfidenceLabel(scoreGap);
-
-      const assignedCandidate = candidateScores.find(
-        (candidate) => candidate.thread.threadId === assignedThreadId,
-      );
-      if (assignedCandidate) {
-        session.assignedScore = assignedCandidate.score;
-        session.scoreFeatures = assignedCandidate.features;
-        session.confidence = computeConfidence(candidateScores, assignedCandidate);
-        if (session.confidenceLabel === 'low') {
-          session.confidence = Math.min(session.confidence, 0.49);
-        }
-      } else {
-        session.assignedScore = assignedThreadId ? 1 : undefined;
-        session.scoreFeatures = emptyFeatures();
-        session.confidence = assignedThreadId ? 1 : undefined;
+      session.assignedScore = match?.score ?? 1;
+      session.scoreFeatures = match?.features ?? emptyFeatures();
+      session.confidence = match ? computeConfidence(candidateScores, match) : 1;
+      if (match && session.confidenceLabel === 'low') {
+        session.confidence = Math.min(session.confidence, 0.49);
       }
 
-      const lowConfidence = session.confidenceLabel === 'low';
-      const shouldLogDebug =
-        !previous ||
-        previous.threadId !== assignedThreadId ||
-        previous.lastEventAt !== session.lastEventAt ||
-        (lowConfidence && previous?.confidenceLabel !== 'low') ||
-        (lowConfidence && previous?.scoreGap !== session.scoreGap);
-      if (shouldLogDebug) {
-        const topCandidates = candidateScores.slice(0, 3).map((candidate) => ({
+      await appendScoreDebug(this.dataDir, {
+        ts: timestamp,
+        sessionId: session.sessionId,
+        conversationId: session.conversationId,
+        assignedThreadId: threadId,
+        bestScore: session.bestScore,
+        secondBestScore: session.secondBestScore,
+        scoreGap,
+        confidenceLabel: session.confidenceLabel,
+        candidates: candidateScores.slice(0, 3).map((candidate) => ({
           threadId: candidate.thread.threadId,
           title: candidate.thread.title,
           score: candidate.score,
           features: candidate.features,
-        }));
-        await appendScoreDebug(this.dataDir, {
-          ts: now.toISOString(),
-          sessionId: session.sessionId,
-          conversationId: session.conversationId,
-          assignedThreadId,
-          bestScore: session.bestScore,
-          secondBestScore: session.secondBestScore,
-          scoreGap: session.scoreGap,
-          confidenceLabel: session.confidenceLabel,
-          candidates: topCandidates,
-        });
-      }
+        })),
+      });
     }
 
-    const sessionsByThread = new Map<string, Session[]>();
-    for (const session of sessions) {
-      if (!session.threadId) {
+    let imported = 0;
+    const chats = [...(cursorHistory?.chats ?? []), ...(claudeHistory?.chats ?? [])];
+    const sessionsByConversation = new Map<string, Session>();
+    for (const session of sessions.values()) {
+      const original = getOriginalChat(session);
+      const id = original ? `${original.source}:${original.id}` : `cursor:${session.conversationId}`;
+      const previous = sessionsByConversation.get(id);
+      if (!previous || session.lastEventAt > previous.lastEventAt) {
+        sessionsByConversation.set(id, session);
+      }
+    }
+    let manuallyNamed: Set<string> | undefined;
+    for (const chat of chats) {
+      const source = chat.source ?? 'cursor';
+      const key = `${source}:${chat.id}`;
+      const existing = sessionsByConversation.get(key);
+      const assigned = existing?.threadId ? threads.get(existing.threadId) : undefined;
+      const threadId = assigned?.threadId ?? existing?.threadId ?? randomUUID();
+      const projectIds = new Set(existing?.projectIds);
+      if (chat.root && projectIds.size === 0) {
+        projectIds.add(await projectForRoot(chat.root));
+      }
+      const savedResponse = existing?.confirmedChat?.latestResponse;
+      const latestResponse = chat.latestResponse && (!savedResponse || chat.latestResponse.at >= savedResponse.at)
+        ? chat.latestResponse
+        : savedResponse;
+      const session: Session = {
+        ...existing,
+        sessionId: existing?.sessionId ?? key,
+        conversationId: existing?.conversationId ?? chat.id,
+        ...(source === 'cursor' ? { cursorChatId: chat.id, cursorTitle: chat.title } : {}),
+        originalChat: {
+          source,
+          id: chat.id,
+          title: chat.title,
+          root: chat.root ?? existing?.originalChat?.root,
+          cliSessionId: chat.cliSessionId ?? existing?.originalChat?.cliSessionId,
+        },
+        threadId,
+        projectIds: [...projectIds],
+        startedAt: existing?.startedAt ?? chat.startedAt,
+        lastEventAt: existing && existing.lastEventAt > chat.lastEventAt ? existing.lastEventAt : chat.lastEventAt,
+        titleCandidate: !existing || isPlaceholderChatTitle(existing.titleCandidate) ? chat.title : existing.titleCandidate,
+        summary: latestResponse?.text ?? existing?.summary ?? '',
+        confirmedChat: latestResponse ? { latestResponse } : {},
+        touchedFiles: existing?.touchedFiles ?? [],
+      };
+      sessions.set(session.sessionId, session);
+      sessionsByConversation.set(key, session);
+      if (!assigned) {
+        imported += existing ? 0 : 1;
+        threads.set(threadId, {
+          threadId,
+          title: chat.title,
+          summary: session.summary,
+          status: 'active',
+          pinned: false,
+          createdAt: session.startedAt,
+          updatedAt: timestamp,
+          lastActivityAt: session.lastEventAt,
+          relatedProjects: session.projectIds,
+          sessionIds: [],
+          plan: createEmptyPlan(timestamp),
+          externalLinks: [],
+        });
+      } else if (isPlaceholderChatTitle(assigned.title)) {
+        manuallyNamed ??= await readManuallyNamedThreads(this.dataDir);
+        if (!manuallyNamed.has(threadId)) {
+          threads.set(threadId, { ...assigned, title: chat.title });
+        }
+      }
+    }
+    for (const [source, history] of [['cursor', cursorHistory], ['claude', claudeHistory]] as const) {
+      if (!history) {
         continue;
       }
-      if (!sessionsByThread.has(session.threadId)) {
-        sessionsByThread.set(session.threadId, []);
-      }
-      sessionsByThread.get(session.threadId)?.push(session);
-    }
-
-    const nextThreads = new Map<string, Thread>();
-    for (const [threadId, threadSessions] of sessionsByThread.entries()) {
-      const existing = threads.get(threadId);
-      const sortedSessions = threadSessions.sort((a, b) =>
-        a.lastEventAt.localeCompare(b.lastEventAt),
-      );
-      const lastActivityAt =
-        sortedSessions[sortedSessions.length - 1]?.lastEventAt ??
-        existing?.lastActivityAt ??
-        now.toISOString();
-      const relatedProjects = Array.from(
-        new Set(sortedSessions.flatMap((session) => session.projectIds)),
-      );
-      const recentFiles = collectRecentFiles(
-        [...sortedSessions].reverse(),
-      );
-
-      const summary =
-        existing?.summary && existing.summary.trim().length > 0
-          ? existing.summary
-          : sortedSessions[sortedSessions.length - 1]?.summary ?? 'Thread summary';
-
-      const title =
-        existing?.title && existing.title.trim().length > 0
-          ? existing.title
-          : sortedSessions[0]?.titleCandidate ?? 'New Thread';
-
-      const createdAt = existing?.createdAt ?? sortedSessions[0]?.startedAt;
-
-      const thread: Thread = {
-        threadId,
-        title,
-        summary,
-        status: existing?.status ?? 'active',
-        pinned: existing?.pinned ?? false,
-        createdAt: createdAt ?? now.toISOString(),
-        updatedAt: now.toISOString(),
-        lastActivityAt,
-        relatedProjects,
-        sessionIds: sortedSessions.map((session) => session.sessionId),
-        plan: existing?.plan ?? createEmptyPlan(now.toISOString()),
-        externalLinks: existing?.externalLinks ?? [],
-        textBlob: existing?.textBlob,
-        recentFiles,
+      const availability = history.availability ?? 'available';
+      const legacy = source === 'cursor' ? this.index.cursorHistoryStatus : this.index.claudeHistoryStatus;
+      const lastSuccessAt = availability === 'available'
+        ? timestamp
+        : this.index.historySources?.[source]?.lastSuccessAt ?? legacyHistorySuccess(legacy, this.index.lastIngestedAt);
+      this.index.historySources = {
+        ...this.index.historySources,
+        [source]: { availability, detail: history.status, lastSuccessAt },
       };
-      thread.textBlob = buildThreadText(thread, sessionsById);
-      nextThreads.set(threadId, thread);
     }
 
-    for (const [threadId, thread] of threads.entries()) {
-      if (!nextThreads.has(threadId)) {
-        nextThreads.set(threadId, thread);
+    this.sessions = [...sessions.values()];
+    this.projects = [...projects.values()];
+    this.threads = [...threads.values()];
+    this.updateThreadMembership();
+    this.index.lastIngestedAt = timestamp;
+    this.index.updatedAt = timestamp;
+    await this.save();
+    return { skipped, imported };
+  }
+
+  private updateThreadMembership(affected?: Set<string | undefined>) {
+    const sessionsById = new Map(this.sessions.map((session) => [session.sessionId, session]));
+    const sessionsByThread = new Map<string, Session[]>();
+    for (const session of this.sessions) {
+      if (session.threadId) {
+        const group = sessionsByThread.get(session.threadId) ?? [];
+        group.push(session);
+        sessionsByThread.set(session.threadId, group);
       }
     }
 
-    const nextThreadsList = Array.from(nextThreads.values());
-    const nextSessionsList = sessions;
-    const nextProjectsList = Array.from(existingProjects.values());
-
-    const latestThread = nextThreadsList
-      .slice()
-      .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt))[0];
-    this.index.activeThreadId = latestThread?.threadId ?? this.index.activeThreadId;
-    this.index.lastIngestedAt = now.toISOString();
-    this.index.updatedAt = now.toISOString();
-
-    this.threads = nextThreadsList;
-    this.sessions = nextSessionsList;
-    this.projects = nextProjectsList;
-
-    await this.save();
+    this.threads = this.threads.map((thread) => {
+      if (affected && !affected.has(thread.threadId)) {
+        return thread;
+      }
+      const members = sessionsByThread.get(thread.threadId);
+      if (!members) {
+        // Preserve legacy records during replay. A manual move can explicitly empty a thread.
+        if (!affected || thread.sessionIds.length === 0) {
+          return thread;
+        }
+        const emptied: Thread = {
+          ...thread,
+          hadSessions: true,
+          sessionIds: [],
+          relatedProjects: hasSavedWork(thread) ? thread.relatedProjects : [],
+          recentFiles: [],
+        };
+        emptied.textBlob = buildThreadText(emptied, sessionsById);
+        return emptied;
+      }
+      members.sort((a, b) => a.lastEventAt.localeCompare(b.lastEventAt));
+      const updated: Thread = {
+        ...thread,
+        lastActivityAt: members[members.length - 1].lastEventAt,
+        relatedProjects: [...new Set(members.flatMap((session) => session.projectIds))],
+        sessionIds: members.map((session) => session.sessionId),
+        recentFiles: collectRecentFiles([...members].reverse()),
+      };
+      updated.textBlob = buildThreadText(updated, sessionsById);
+      return updated;
+    });
   }
 
   async save() {
     const files = getStateFiles(this.dataDir);
-    await writeJsonFile(files.projectsPath, this.projects);
-    await writeJsonFile(files.sessionsPath, this.sessions);
-    await writeJsonFile(files.threadsPath, this.threads);
-    await writeJsonFile(files.indexPath, this.index);
+    await fs.mkdir(files.stateDir, { recursive: true });
+    const temporary = `${files.snapshotPath}.${randomUUID()}.tmp`;
+    const raw = JSON.stringify({
+      projects: this.projects,
+      sessions: this.sessions,
+      threads: this.threads,
+      index: this.index,
+    } satisfies SavedSnapshot, null, 2);
+    try {
+      await fs.writeFile(temporary, raw, { flag: 'wx', flush: true });
+      if (await readOptionalFile(files.snapshotPath) !== this.savedSnapshot) {
+        throw new Error('The archive changed in another window. Try the action again.');
+      }
+      await fs.rename(temporary, files.snapshotPath);
+      this.savedSnapshot = raw;
+    } finally {
+      await fs.rm(temporary, { force: true });
+    }
   }
 
   async recordAction(type: UserActionType, details: Record<string, unknown>) {
@@ -1156,21 +1362,44 @@ export class AtlasStateManager {
     });
   }
 
-  async moveSession(sessionId: string, threadId: string) {
+  async moveSession(sessionId: string, threadId: string, markActive = false) {
     const session = this.getSession(sessionId);
-    if (!session) {
-      throw new Error('Session not found');
+    if (!session || !this.getThread(threadId)) {
+      throw new Error('Session or thread not found');
     }
     const previousThreadId = session.threadId;
     session.threadId = threadId;
+    session.assignedThreadId = threadId;
     session.confidence = 1;
+    this.baselineConfig = await loadBaselineConfig(this.dataDir);
     const action = await this.recordAction('MOVE_SESSION', {
       sessionId,
       fromThreadId: previousThreadId,
       toThreadId: threadId,
     });
     await this.writeMoveExamples(session, threadId, action.actionId);
-    await this.refreshFromEvents();
+    this.updateThreadMembership(new Set([previousThreadId, threadId]));
+    if (markActive) {
+      this.index.activeThreadId = threadId;
+    }
+    await this.save();
+  }
+
+  async saveWorkNotes(threadId: string, notes: WorkNotes, expectedUpdatedAt?: string) {
+    const thread = this.getThread(threadId);
+    if (!thread) {
+      throw new Error('Thread not found.');
+    }
+    if (expectedUpdatedAt && thread.plan.updatedAt !== expectedUpdatedAt) {
+      throw new Error('Work notes changed in another window. Reopen the thread and review the saved notes.');
+    }
+    const updatedAt = new Date().toISOString();
+    thread.plan = { ...thread.plan, ...notes, updatedAt };
+    thread.updatedAt = updatedAt;
+    if (thread.status === 'active') {
+      this.index.activeThreadId = threadId;
+    }
+    await this.save();
   }
 
   async renameThread(threadId: string, title: string) {
@@ -1203,6 +1432,11 @@ export class AtlasStateManager {
       throw new Error('Thread not found');
     }
     thread.status = status;
+    if (status === 'active') {
+      this.index.activeThreadId = threadId;
+    } else if (this.index.activeThreadId === threadId) {
+      delete this.index.activeThreadId;
+    }
     thread.updatedAt = new Date().toISOString();
     const actionType: UserActionType =
       status === 'done'
@@ -1223,9 +1457,14 @@ export class AtlasStateManager {
     if (!source || !target) {
       throw new Error('Thread not found');
     }
+    if (hasSavedWork(source)) {
+      throw new Error('The source has saved work notes. Link its conversations individually to keep those notes.');
+    }
+    target.pinned ||= source.pinned;
     for (const session of this.sessions) {
       if (session.threadId === sourceThreadId) {
         session.threadId = targetThreadId;
+        session.assignedThreadId = targetThreadId;
       }
     }
     this.threads = this.threads.filter((thread) => thread.threadId !== sourceThreadId);
@@ -1234,7 +1473,11 @@ export class AtlasStateManager {
       targetThreadId,
     });
     await this.writeMergeExample(sourceThreadId, targetThreadId, action.actionId);
-    await this.refreshFromEvents();
+    this.updateThreadMembership(new Set([targetThreadId]));
+    if (this.index.activeThreadId === sourceThreadId) {
+      this.index.activeThreadId = targetThreadId;
+    }
+    await this.save();
   }
 
   async setActiveThread(threadId?: string) {

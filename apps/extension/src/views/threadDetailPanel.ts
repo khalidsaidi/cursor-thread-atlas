@@ -1,8 +1,84 @@
-import * as vscode from 'vscode';
-import type { Session, Thread } from '../state/types';
+import { randomBytes } from 'node:crypto';
+import type * as vscode from 'vscode';
+import { isAmbientConversation } from '../state/atlasState';
+import { savedProgressExcerpt } from '../state/progressExcerpt';
+import {
+  claudeSessionLink,
+  getOriginalChat,
+  sourceLabel,
+  type AtlasState,
+  type OriginalChat,
+  type Project,
+  type Session,
+  type Thread,
+} from '../state/types';
 
-function escapeHtml(value: string): string {
-  return value
+type ThreadDetails = {
+  thread: Thread;
+  projects: Project[];
+  files: string[];
+  sessions: Session[];
+};
+
+const NO_NEXT_ACTION = 'No next action was saved in Thread Atlas.';
+
+function originalSessionReference(original?: OriginalChat): string[] {
+  if (!original) {
+    return ['Atlas archive. No original chat is linked.'];
+  }
+  const lines = [`${sourceLabel(original.source)} · ${original.title}`];
+  const link = claudeSessionLink(original);
+  lines.push(link ?? `Session ID: ${original.id}`);
+  if (original.cliSessionId) {
+    lines.push(`Claude Code session ID: ${original.cliSessionId}`);
+  }
+  if (original.source === 'cursor' && original.root) {
+    lines.push(`Cursor workspace: ${original.root}`);
+  }
+  return lines;
+}
+
+export function buildThreadDetails(state: AtlasState, threadId: string): ThreadDetails | undefined {
+  const thread = state.threads.find((item) => item.threadId === threadId);
+  if (!thread) {
+    return undefined;
+  }
+
+  const sessions = state.sessions
+    .filter((session) => session.threadId === threadId)
+    .sort((a, b) => b.lastEventAt.localeCompare(a.lastEventAt));
+  const chats = sessions.filter((session) => session.confirmedChat);
+  const relevantSessions =
+    chats.length > 0
+      ? chats
+      : sessions.filter((session) => !isAmbientConversation(session.conversationId));
+  const projectIds = new Set(
+    relevantSessions.length
+      ? relevantSessions.flatMap((session) => session.projectIds)
+      : thread.relatedProjects,
+  );
+  const projects = state.projects.filter((project) => projectIds.has(project.projectId));
+  const roots = projects
+    .flatMap((project) =>
+      project.roots.map((root) => ({
+        project: project.name,
+        root: root.replace(/\\/g, '/').replace(/\/$/, ''),
+      })),
+    )
+    .sort((a, b) => b.root.length - a.root.length);
+  const files = new Set<string>();
+  for (const session of relevantSessions) {
+    for (const file of session.touchedFiles) {
+      const normalized = file.replace(/\\/g, '/');
+      const repo = roots.find(({ root }) => normalized.startsWith(`${root}/`));
+      files.add(repo ? `${repo.project} / ${normalized.slice(repo.root.length + 1)}` : normalized);
+    }
+  }
+  return { thread, projects, files: [...files].slice(0, 12), sessions };
+}
+
+function escapeHtml(text: string) {
+  return text
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -12,422 +88,236 @@ function escapeHtml(value: string): string {
 
 function formatDate(value: string) {
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return value;
-  }
-  return date.toLocaleString();
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
-function formatStatus(status: string) {
-  return status.charAt(0).toUpperCase() + status.slice(1);
-}
-
-export function buildResumeText(thread: Thread, sessions: Session[] = []): string {
-  const goal = thread.plan.goal || thread.summary || thread.title;
-  const currentPlan =
-    thread.plan.currentPlan.length > 0
-      ? thread.plan.currentPlan
-      : ['(add plan items)'];
-  const nextActions =
-    thread.plan.nextActions.length > 0
-      ? thread.plan.nextActions
-      : ['(add next actions)'];
-  const touchedFiles = Array.from(
-    new Set(sessions.flatMap((session) => session.touchedFiles)),
-  ).slice(0, 12);
-
-  const lines = [
-    `Goal: ${goal}`,
-    '',
-    'Plan:',
-    ...currentPlan.map((item) => `- ${item}`),
-    '',
-    'Next steps:',
-    ...nextActions.map((item) => `- ${item}`),
-  ];
-
-  if (touchedFiles.length > 0) {
-    lines.push('', 'Touched files:');
-    lines.push(...touchedFiles.map((file) => `- ${file}`));
+export function buildResumeText({
+  thread,
+  projects,
+  files,
+  sessions,
+}: ThreadDetails): string {
+  const { goal, established, decisions, references, constraints, currentPlan, nextActions } = thread.plan;
+  const lines = ['Continue the Thread Atlas work below.', '', 'Thread', thread.title];
+  lines.push('', 'Goal', goal || 'No goal was saved in Thread Atlas.');
+  if (established) {
+    lines.push('', 'Established findings (saved)', established);
   }
-
+  if (decisions?.length) {
+    lines.push('', 'Saved decisions', ...decisions.map((item) => `- ${item}`));
+  }
+  if (constraints.length) {
+    lines.push('', 'Constraints', ...constraints.map((item) => `- ${item}`));
+  }
+  if (currentPlan.length) {
+    lines.push('', 'Plan', ...currentPlan.map((item) => `- ${item}`));
+  }
+  lines.push(
+    '',
+    'Saved next actions',
+    ...(nextActions.length ? nextActions.map((item) => `- ${item}`) : [NO_NEXT_ACTION]),
+  );
+  if (projects.length) {
+    lines.push('', 'Projects', ...projects.map((project) => `- ${project.name}`));
+  }
+  if (references?.length) {
+    lines.push('', 'Saved files and branches', ...references.map((item) => `- ${item}`));
+  }
+  if (files.length) {
+    lines.push('', 'Files recorded in sessions', ...files.map((file) => `- ${file}`));
+  }
+  if (thread.externalLinks.length) {
+    lines.push('', 'Saved links', ...thread.externalLinks.map((link) => `- ${link}`));
+  }
+  const originals = sessions.flatMap((session) => {
+    const original = getOriginalChat(session);
+    return original ? [originalSessionReference(original)] : [];
+  });
+  lines.push('', 'Original sessions');
+  if (originals.length) {
+    lines.push(...originals.flatMap((reference, index) => index ? ['', ...reference] : reference));
+  } else {
+    lines.push(...originalSessionReference());
+  }
+  const excerpts = sessions.flatMap((session) => {
+    const response = session.confirmedChat?.latestResponse;
+    const text = response ? savedProgressExcerpt(response.text) : '';
+    if (!response || !text) {
+      return [];
+    }
+    const original = getOriginalChat(session);
+    return [{ text, at: response.at, title: original?.title ?? session.titleCandidate, source: sourceLabel(original?.source) }];
+  }).sort((a, b) => b.at.localeCompare(a.at)).slice(0, 4);
+  if (excerpts.length) {
+    lines.push('', 'Transcript excerpts (recorded replies)');
+    for (const excerpt of excerpts) {
+      lines.push(
+        '',
+        `${excerpt.source} · ${excerpt.title} (${formatDate(excerpt.at)})`,
+        ...excerpt.text.split('\n').map((line) => `> ${line}`),
+      );
+    }
+  }
   return lines.join('\n');
 }
 
-export type ModelStatus = {
-  mode: 'baseline' | 'learned';
-  lockEnabled?: boolean;
-  learned?: {
-    accepted: boolean;
-    trainedAt?: string;
-    holdoutAccuracy?: number;
-    baselineAccuracy?: number;
-    trainingExamplesCount?: number;
-    pairwiseExamplesCount?: number;
-    nodeCount?: number;
-    runtimeMs?: number;
-  };
-  candidate?: {
-    accepted: boolean;
-    trainedAt?: string;
-    holdoutAccuracy?: number;
-    baselineAccuracy?: number;
-    nodeCount?: number;
-    runtimeMs?: number;
-  };
-};
+function renderList(items: string[]) {
+  return `<ul>${items.map((text) => `<li>${escapeHtml(text)}</li>`).join('')}</ul>`;
+}
 
-export async function openThreadDetailPanel(
-  thread: Thread,
-  sessions: Session[],
-  onResume: (text: string) => Promise<void>,
-  onExplain?: () => Promise<void>,
-  onImprove?: () => Promise<void>,
-  onRevert?: () => Promise<void>,
-  onViewFormula?: () => Promise<void>,
-  onToggleLock?: () => Promise<void>,
-  onResetModel?: () => Promise<void>,
-  onViewCandidate?: () => Promise<void>,
-  onActivateCandidate?: () => Promise<void>,
-  onDiscardCandidate?: () => Promise<void>,
-  modelStatus?: ModelStatus,
-) {
-  const panel = vscode.window.createWebviewPanel(
-    'threadAtlas.threadDetail',
-    `Thread: ${thread.title}`,
-    vscode.ViewColumn.One,
-    {
-      enableScripts: true,
-    },
-  );
+function noteField(name: string, label: string, value: string, rows: number) {
+  return `<label>${label}<textarea name="${name}" rows="${rows}">${escapeHtml(value)}</textarea></label>`;
+}
 
-  const uniqueFiles = Array.from(
-    new Set(sessions.flatMap((session) => session.touchedFiles)),
-  ).slice(0, 20);
-
+export function renderThreadDetails(panel: vscode.WebviewPanel, details: ThreadDetails) {
+  const { thread, projects, files, sessions } = details;
+  const { plan } = thread;
+  const nonce = randomBytes(16).toString('hex');
+  const status = { active: 'Active', paused: 'Paused', done: 'Done' }[thread.status];
+  panel.title = thread.title;
   const sessionItems = sessions
-    .slice()
-    .sort((a, b) => b.lastEventAt.localeCompare(a.lastEventAt))
-    .map(
-      (session) => `
-        <li class="session">
-          <div class="session-title">${escapeHtml(session.titleCandidate)}</div>
-          <div class="session-meta">${escapeHtml(
-            formatDate(session.lastEventAt),
-          )}</div>
-          <div class="session-summary">${escapeHtml(session.summary)}</div>
-        </li>
-      `,
-    )
+    .map((session) => {
+      const original = getOriginalChat(session);
+      const title = original?.title ?? session.titleCandidate;
+      const source = original || session.confirmedChat
+        ? sourceLabel(original?.source)
+        : isAmbientConversation(session.conversationId)
+          ? 'Ambient'
+          : 'Unverified';
+      const response = session.confirmedChat?.latestResponse;
+      const excerpt = response && savedProgressExcerpt(response.text);
+      const button = original
+        ? `<button type="button" data-session="${escapeHtml(session.sessionId)}" aria-label="Open ${escapeHtml(title)} in ${source}">Open in ${source}</button>`
+        : '';
+      return `<li><div class="session"><div><strong>${escapeHtml(title)}</strong>
+      <div class="meta">${escapeHtml(formatDate(session.lastEventAt))} · ${source}</div>
+      </div>${button}</div>
+      ${excerpt ? `<blockquote>${escapeHtml(excerpt)}</blockquote>` : ''}</li>`;
+    })
     .join('');
 
-  const fileItems = uniqueFiles
-    .map((file) => `<li>${escapeHtml(file)}</li>`)
-    .join('');
-
-  const learnedStatus = modelStatus?.learned;
-  const candidateStatus = modelStatus?.candidate;
-  const lockLine = `Model locked: ${modelStatus?.lockEnabled ? 'Yes' : 'No'}`;
-  const lockLabel = modelStatus?.lockEnabled ? 'Unlock Model' : 'Lock Model';
-
-  panel.webview.html = `
-    <!DOCTYPE html>
-    <html lang="en">
-      <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <style>
-          body {
-            font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
-            margin: 0;
-            padding: 24px;
-            color: var(--vscode-foreground);
-            background: var(--vscode-editor-background);
-          }
-          h1 {
-            margin: 0 0 4px 0;
-            font-size: 20px;
-          }
-          .meta {
-            color: var(--vscode-descriptionForeground);
-            margin-bottom: 16px;
-            font-size: 12px;
-          }
-          .badge {
-            display: inline-block;
-            padding: 2px 8px;
-            border-radius: 999px;
-            font-size: 11px;
-            background: var(--vscode-badge-background);
-            color: var(--vscode-badge-foreground);
-            margin-right: 8px;
-          }
-          .section {
-            margin-top: 20px;
-          }
-          .section h2 {
-            font-size: 13px;
-            letter-spacing: 0.08em;
-            text-transform: uppercase;
-            margin: 0 0 8px 0;
-            color: var(--vscode-descriptionForeground);
-          }
-          .summary {
-            font-size: 14px;
-            line-height: 1.5;
-          }
-          .sessions {
-            list-style: none;
-            padding: 0;
-            margin: 0;
-          }
-          .session {
-            padding: 12px;
-            border: 1px solid var(--vscode-editorWidget-border);
-            border-radius: 8px;
-            margin-bottom: 12px;
-          }
-          .session-title {
-            font-weight: 600;
-            margin-bottom: 4px;
-          }
-          .session-meta {
-            font-size: 11px;
-            color: var(--vscode-descriptionForeground);
-            margin-bottom: 6px;
-          }
-          .session-summary {
-            font-size: 13px;
-          }
-          .files {
-            columns: 2;
-            gap: 12px;
-            list-style: disc;
-            padding-left: 18px;
-          }
-          .actions {
-            margin-top: 16px;
-            display: flex;
-            gap: 12px;
-          }
-          .model-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-            gap: 12px;
-            margin-top: 12px;
-          }
-          .model-card {
-            border: 1px solid var(--vscode-editorWidget-border);
-            border-radius: 8px;
-            padding: 12px;
-          }
-          .model-title {
-            font-weight: 600;
-            margin-bottom: 6px;
-          }
-          .model-line {
-            font-size: 12px;
-            color: var(--vscode-descriptionForeground);
-            margin-bottom: 4px;
-          }
-          .model-actions {
-            margin-top: 12px;
-            display: flex;
-            flex-wrap: wrap;
-            gap: 8px;
-          }
-          button {
-            background: var(--vscode-button-background);
-            color: var(--vscode-button-foreground);
-            border: none;
-            padding: 8px 14px;
-            border-radius: 6px;
-            cursor: pointer;
-            font-weight: 600;
-          }
-          button.secondary {
-            background: var(--vscode-button-secondaryBackground);
-            color: var(--vscode-button-secondaryForeground);
-          }
-        </style>
-      </head>
-      <body>
-        <h1>${escapeHtml(thread.title)}</h1>
-        <div class="meta">
-          <span class="badge">${escapeHtml(formatStatus(thread.status))}</span>
-          <span class="badge">${thread.pinned ? 'Pinned' : 'Unpinned'}</span>
-          Last activity: ${escapeHtml(formatDate(thread.lastActivityAt))}
-        </div>
-        <div class="summary">${escapeHtml(thread.summary)}</div>
-        <div class="actions">
-          <button id="resume">Copy Resume</button>
-          <button id="explain" class="secondary">Why this thread?</button>
-          <button id="improve" class="secondary">Improve Threading</button>
-          <button id="revert" class="secondary">Revert to Baseline</button>
-          <button id="formula" class="secondary">View Learned Formula</button>
-          <button id="refresh" class="secondary">Refresh</button>
-        </div>
-        <div class="section">
-          <h2>Threading Model</h2>
-          <div class="summary">
-            Mode: ${escapeHtml(modelStatus?.mode ?? 'baseline')}
-          </div>
-          <div class="summary">
-            ${lockLine}
-          </div>
-          <div class="model-grid">
-            <div class="model-card">
-              <div class="model-title">Learned</div>
-              <div class="model-line">Status: ${
-                learnedStatus
-                  ? learnedStatus.accepted
-                    ? 'Accepted'
-                    : 'Not accepted'
-                  : 'Not trained'
-              }</div>
-              <div class="model-line">Holdout: ${
-                learnedStatus?.holdoutAccuracy?.toFixed?.(2) ?? 'n/a'
-              }</div>
-              <div class="model-line">Nodes: ${
-                learnedStatus?.nodeCount ?? 'n/a'
-              }</div>
-              <div class="model-line">Runtime (ms): ${
-                learnedStatus?.runtimeMs ?? 'n/a'
-              }</div>
-            </div>
-            <div class="model-card">
-              <div class="model-title">Candidate</div>
-              <div class="model-line">Status: ${
-                candidateStatus
-                  ? candidateStatus.accepted
-                    ? 'Accepted'
-                    : 'Not accepted'
-                  : 'None'
-              }</div>
-              <div class="model-line">Holdout: ${
-                candidateStatus?.holdoutAccuracy?.toFixed?.(2) ?? 'n/a'
-              }</div>
-              <div class="model-line">Nodes: ${
-                candidateStatus?.nodeCount ?? 'n/a'
-              }</div>
-              <div class="model-line">Runtime (ms): ${
-                candidateStatus?.runtimeMs ?? 'n/a'
-              }</div>
-            </div>
-          </div>
-          ${
-            learnedStatus
-              ? `<div class="summary">Training data: ${
-                  learnedStatus.trainingExamplesCount ?? 'n/a'
-                } examples, ${
-                  learnedStatus.pairwiseExamplesCount ?? 'n/a'
-                } pairwise</div>`
-              : ''
-          }
-          <div class="model-actions">
-            <button id="lock" class="secondary">${lockLabel}</button>
-            <button id="reset" class="secondary">Reset Learned Model</button>
-            <button id="candidate-view" class="secondary">View Candidate</button>
-            <button id="candidate-activate" class="secondary">Activate Candidate</button>
-            <button id="candidate-discard" class="secondary">Discard Candidate</button>
-          </div>
-        </div>
-        <div class="section">
-          <h2>Sessions</h2>
-          <ul class="sessions">${sessionItems || '<li>No sessions yet.</li>'}</ul>
-        </div>
-        <div class="section">
-          <h2>Touched Files</h2>
-          <ul class="files">${fileItems || '<li>No file edits captured.</li>'}</ul>
-        </div>
-        <script>
-          const vscode = acquireVsCodeApi();
-          document.getElementById('resume').addEventListener('click', () => {
-            vscode.postMessage({ command: 'resume' });
-          });
-          document.getElementById('explain').addEventListener('click', () => {
-            vscode.postMessage({ command: 'explain' });
-          });
-          document.getElementById('improve').addEventListener('click', () => {
-            vscode.postMessage({ command: 'improve' });
-          });
-          document.getElementById('revert').addEventListener('click', () => {
-            vscode.postMessage({ command: 'revert' });
-          });
-          document.getElementById('formula').addEventListener('click', () => {
-            vscode.postMessage({ command: 'formula' });
-          });
-          document.getElementById('lock').addEventListener('click', () => {
-            vscode.postMessage({ command: 'lock' });
-          });
-          document.getElementById('reset').addEventListener('click', () => {
-            vscode.postMessage({ command: 'reset' });
-          });
-          document.getElementById('candidate-view').addEventListener('click', () => {
-            vscode.postMessage({ command: 'candidateView' });
-          });
-          document.getElementById('candidate-activate').addEventListener('click', () => {
-            vscode.postMessage({ command: 'candidateActivate' });
-          });
-          document.getElementById('candidate-discard').addEventListener('click', () => {
-            vscode.postMessage({ command: 'candidateDiscard' });
-          });
-          document.getElementById('refresh').addEventListener('click', () => {
-            vscode.postMessage({ command: 'refresh' });
-          });
-        </script>
-      </body>
-    </html>
-  `;
-
-  panel.webview.onDidReceiveMessage(async (message) => {
-    if (message?.command === 'resume') {
-      await onResume(buildResumeText(thread, sessions));
+  panel.webview.html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'">
+  <title>${escapeHtml(thread.title)}</title>
+  <style nonce="${nonce}">
+    body { max-width: 48rem; margin: 0 auto; padding: 24px; font-family: var(--vscode-font-family); }
+    header { display: flex; align-items: flex-start; gap: 12px 24px; flex-wrap: wrap; justify-content: space-between; }
+    h1 { margin: 0; font-size: 1.6em; overflow-wrap: anywhere; }
+    h2 { margin: 0 0 6px; font-size: 1.05em; }
+    section { margin-top: 20px; overflow-wrap: anywhere; }
+    p, ul { margin: 0; }
+    li + li { margin-top: 6px; }
+    .actions, .session { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+    .session { justify-content: space-between; }
+    blockquote { margin: 6px 0 12px; padding-left: 12px; border-left: 2px solid var(--vscode-panel-border); white-space: pre-wrap; }
+    .meta { color: var(--vscode-descriptionForeground); margin-top: 4px; }
+    .recorded { white-space: pre-wrap; }
+    label { display: block; margin: 0 0 12px; }
+    textarea { display: block; box-sizing: border-box; width: 100%; margin-top: 4px; padding: 6px; resize: vertical;
+      font: inherit; color: var(--vscode-input-foreground); background: var(--vscode-input-background);
+      border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); }
+    button { padding: 6px 12px; border: 1px solid transparent; font: inherit; cursor: pointer;
+      color: var(--vscode-button-foreground); background: var(--vscode-button-background); }
+    button:hover { background: var(--vscode-button-hoverBackground); }
+    button:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>${escapeHtml(thread.title)}</h1>
+      <p class="meta">${escapeHtml([status, ...projects.map((project) => project.name)].join(' · '))}</p>
+    </div>
+    <div class="actions">
+      <button type="button" id="edit">Edit Work</button>
+      <button type="button" id="copy">Copy Recap</button>
+    </div>
+  </header>
+  <section id="notes">
+    <h2>Goal</h2><p class="recorded">${escapeHtml(plan.goal || 'No saved goal.')}</p>
+    ${plan.established ? `<section><h2>Established findings</h2><p class="recorded">${escapeHtml(plan.established)}</p></section>` : ''}
+    ${plan.decisions?.length ? `<section><h2>Saved decisions</h2>${renderList(plan.decisions)}</section>` : ''}
+    <section><h2>Saved next actions</h2>${plan.nextActions.length ? renderList(plan.nextActions) : `<p>${NO_NEXT_ACTION}</p>`}</section>
+    ${plan.references?.length ? `<section><h2>Saved files and branches</h2>${renderList(plan.references)}</section>` : ''}
+  </section>
+  <section>
+    <form id="work" data-version="${escapeHtml(plan.updatedAt)}" hidden>
+      ${noteField('goal', 'Goal', plan.goal, 2)}
+      ${noteField('established', 'Established findings', plan.established ?? '', 3)}
+      ${noteField('decisions', 'Decisions, one per line', plan.decisions?.join('\n') ?? '', 3)}
+      ${noteField('references', 'Files and branches, one per line', plan.references?.join('\n') ?? '', 3)}
+      ${noteField('nextActions', 'Next actions, one per line', plan.nextActions.join('\n'), 3)}
+      <div class="actions">
+        <button type="submit" id="save">Save Work</button>
+        <button type="button" id="cancel">Cancel Edit</button>
+      </div>
+    </form>
+  </section>
+  ${files.length ? `<section><h2>Files recorded in sessions</h2>${renderList(files)}</section>` : ''}
+  <section>
+    <div class="actions"><h2>Sessions</h2><button type="button" id="link">Link Conversation</button></div>
+    ${sessionItems ? `<ul>${sessionItems}</ul>` : '<p>No sessions recorded.</p>'}
+  </section>
+  <script nonce="${nonce}">
+    const vscode = acquireVsCodeApi();
+    const form = document.getElementById('work');
+    const notes = document.getElementById('notes');
+    const edit = document.getElementById('edit');
+    const save = document.getElementById('save');
+    const values = () => Object.fromEntries(new FormData(form));
+    const saved = values();
+    let version = form.dataset.version;
+    function showEdit(open) {
+      form.hidden = !open;
+      edit.hidden = open;
+      notes.hidden = open;
     }
-    if (message?.command === 'refresh') {
-      panel.dispose();
-      await openThreadDetailPanel(
-        thread,
-        sessions,
-        onResume,
-        onExplain,
-        onImprove,
-        onRevert,
-        onViewFormula,
-        onToggleLock,
-        onResetModel,
-        onViewCandidate,
-        onActivateCandidate,
-        onDiscardCandidate,
-        modelStatus,
-      );
+    const draft = vscode.getState();
+    if (draft && JSON.stringify(draft.values) !== JSON.stringify(saved)) {
+      for (const [name, value] of Object.entries(draft.values)) {
+        form.elements.namedItem(name).value = value;
+      }
+      version = draft.version;
+      showEdit(true);
+    } else {
+      vscode.setState(undefined);
     }
-    if (message?.command === 'explain' && onExplain) {
-      await onExplain();
+    edit.addEventListener('click', () => {
+      showEdit(true);
+      form.elements.namedItem('goal').focus();
+    });
+    form.addEventListener('input', () => vscode.setState({ values: values(), version }));
+    document.getElementById('cancel').addEventListener('click', () => {
+      form.reset();
+      version = form.dataset.version;
+      vscode.setState(undefined);
+      showEdit(false);
+      edit.focus();
+    });
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const fields = Object.fromEntries(Object.entries(values()).map(([name, value]) => [
+        name, name === 'goal' || name === 'established'
+          ? value.trim()
+          : value.split(/\\r?\\n/).map((line) => line.trim()).filter(Boolean).join('\\n')
+      ]));
+      vscode.setState({ values: fields, version });
+      save.disabled = true;
+      vscode.postMessage({ command: 'saveWork', fields, version });
+    });
+    window.addEventListener('message', (event) => {
+      if (event.data.command === 'saveFailed') save.disabled = false;
+    });
+    document.getElementById('copy').addEventListener('click', () => vscode.postMessage({ command: 'copyRecap' }));
+    document.getElementById('link').addEventListener('click', () => vscode.postMessage({ command: 'linkConversation' }));
+    for (const button of document.querySelectorAll('[data-session]')) {
+      button.addEventListener('click', () => vscode.postMessage({ command: 'openSession', sessionId: button.dataset.session }));
     }
-    if (message?.command === 'improve' && onImprove) {
-      await onImprove();
-    }
-    if (message?.command === 'revert' && onRevert) {
-      await onRevert();
-    }
-    if (message?.command === 'formula' && onViewFormula) {
-      await onViewFormula();
-    }
-    if (message?.command === 'lock' && onToggleLock) {
-      await onToggleLock();
-    }
-    if (message?.command === 'reset' && onResetModel) {
-      await onResetModel();
-    }
-    if (message?.command === 'candidateView' && onViewCandidate) {
-      await onViewCandidate();
-    }
-    if (message?.command === 'candidateActivate' && onActivateCandidate) {
-      await onActivateCandidate();
-    }
-    if (message?.command === 'candidateDiscard' && onDiscardCandidate) {
-      await onDiscardCandidate();
-    }
-  });
+  </script>
+</body>
+</html>`;
 }

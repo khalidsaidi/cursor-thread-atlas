@@ -1,66 +1,44 @@
 # Cursor Thread Atlas
 
-Turn every Cursor chat into a cross-repo thread you can resume anytime.
+**Pick up project work across Cursor and Claude Code.** Bring related conversations together, keep track of what you decided, and return to the exact session you need.
 
-## User Guide
+In the Goal Guardian documentation review, **Goal Guardian commit review** in Cursor and **Repo main ideas vs intent** in Claude Code both informed the same work. Link them under **Goal Guardian documentation verification**. Save the decision to use current `main` for release claims and the next check for platform and real-model evidence. When you come back, open either original or copy a recap into a fresh chat.
 
-### What it captures
-- Hook events: `beforeSubmitPrompt`, `afterAgentResponse`, `afterFileEdit`, `stop`.
-- Truncated prompt/response text (default 4k chars) + lengths.
-- File paths and edit counts (no old/new content stored).
-- Session and thread metadata (timestamps, project roots, summaries).
+![Thread Atlas in Cursor showing Goal Guardian documentation verification, its saved decision and next action, and both linked conversations.](resources/goal-guardian-walkthrough.png)
 
-### What it does NOT capture
-- No full file diffs or raw file contents.
-- No shell history or terminal output.
-- No cloud sync unless explicitly enabled (local-first default).
+_Thread Atlas v0.0.56 with sample data based on the Goal Guardian walkthrough._
 
-### Quick start (60 seconds)
-1) Install the extension
-2) Open the **Thread Atlas** view (Activity Bar)
-3) Click **Enable tracking**
-4) Restart Cursor once
-5) Send a prompt in Cursor Agent - Threads should start appearing
+## Get started
 
-If you prefer the Command Palette:
-- Run **Thread Atlas: Install Hooks (Global)**, then restart.
+1. For manual installation, get the `.vsix` from [GitHub Releases](https://github.com/khalidsaidi/cursor-thread-atlas/releases) and run **Extensions: Install from VSIX…** in Cursor’s Command Palette. Then open **Thread Atlas** in the Activity Bar.
+2. Open **History Sources** to see what Atlas can read on this machine. Choose **Refresh Local History** to import completed conversations from the available sources.
+3. Expand the current project or use **Search**. The current workspace appears first. Search shows each result’s project and source. Select a conversation to reopen it.
 
-### How threads work
-- A **Session** groups hook events for a single conversation.
-- A **Thread** can include sessions across multiple projects.
-- Threads are assigned with a baseline scorer (text similarity, recency, file overlap, pin, etc.).
-- If confidence is low, the UI hints: "Multiple possible threads".
+## Connect conversations and keep your place
 
-### Correct threads
-Manual actions improve quality and create training examples:
-- **Move Session** to another thread
-- **Merge Threads**
-- **Rename**, **Pin**, **Pause**, **Mark Done**
+1. Right-click a conversation and choose **Open Thread Details**. Use **Rename Thread** from the sidebar if you want to give the work its own name.
+2. In Thread Details, choose **Link Conversation** and select a related conversation. This changes where it appears in Atlas. Its original session stays in its source app.
+3. Choose **Edit Work** to save your goal, established findings, decisions, files or branches, and next actions.
+4. Return to the work through the sidebar or Search. Use **Sessions** to open the original you want. For a fresh chat, choose **Copy Recap**. It includes your saved notes, original-session references, and labeled excerpts from the conversations. Review the text before pasting it.
 
-### Learning (local only)
-- Learning uses your corrections to evolve a scoring formula locally.
-- Baseline remains the safe fallback.
-- Use **Improve Threading (Learn)** when you have enough corrections.
-- You can **Lock** the model to prevent replacement and review a candidate model.
+Pin important work, pause it, or mark it done using the thread’s context menu. **Mark Thread Active** brings it to the top of its project. **Manage Hidden Projects** lets you hide or restore groups in the sidebar and Search. Work can appear under more than one project when it spans repositories.
 
-### Disable / uninstall / delete data
-- Run **Thread Atlas: Uninstall Hooks** to remove hooks.
-- Disable the extension to stop all processing.
-- Delete local data in your extension global storage directory to wipe state.
+## Supported history
 
-## Key Commands
-- Thread Atlas: Install Hooks (Global)
-- Thread Atlas: Diagnostic Report
-- Thread Atlas: Improve Threading (Learn)
-- Thread Atlas: Revert to Baseline
-- Thread Atlas: Self Check
+| Source                         | What Atlas can use                                                                                                                                                      |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Cursor                         | Completed conversations in a supported local Cursor history index. Reopen the original from that conversation’s Cursor workspace.                                       |
+| Claude Code Desktop on Windows | Completed, unarchived desktop sessions in locally present Claude profiles, including sessions from the Windows app that use WSL. Originals open in Claude Code Desktop. |
+| Older Thread Atlas records     | Saved history and recaps. Reopening the original depends on whether Atlas can match it to an available source.                                                          |
 
-## Settings
-- `threadAtlas.threading.mode`: `baseline` or `learned`
-- `threadAtlas.threading.lockLearnedModel`: prevent replacing the learned model
+Atlas imports on demand. After a chat finishes, select **Refresh** to bring it in. **History Sources** shows available, missing, or unsupported history and the last successful refresh for each source. If one source becomes unavailable, Atlas keeps what it already saved and can still import from available sources.
 
-## Release Notes
+## Local data and upgrades
 
-### 0.0.17
-- Status bar indicator works reliably in Cursor (ASCII + color).
-- Setup panel shows last-event age and updates quickly on live capture.
+Atlas reads source history locally and opens Cursor’s history database read-only. It stores imported titles, source references, short response excerpts, and the notes and organization you add in Cursor’s extension storage. **Copy Recap** writes the recap to your system clipboard.
+
+If you’re upgrading from v0.0.50 with Atlas hooks installed, run **Thread Atlas: Uninstall Hooks** in that version before installing the new VSIX. This removes the old hooks while keeping the archive. Then open the new version and refresh.
+
+The current release reads older archives in place and stores new changes in a single snapshot. Older versions still read the earlier state files after a downgrade. Edits saved in the new snapshot are available when you return to the current release.
+
+[Report an installation or compatibility issue](https://github.com/khalidsaidi/cursor-thread-atlas/issues)

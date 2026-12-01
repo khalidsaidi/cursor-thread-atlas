@@ -1,9 +1,10 @@
 .vscode/**
 .vscode-test/**
 out/**
-!out/bin/**
 node_modules/**
 src/**
+scripts/**
+dist/*.png
 .gitignore
 .yarnrc
 esbuild.js

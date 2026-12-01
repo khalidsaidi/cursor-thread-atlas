@@ -1,97 +1,192 @@
-import { Link } from 'react-router-dom';
-import { ArrowRight, Sparkles, FolderGit2, Waypoints } from 'lucide-react';
-import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card';
+import { ArrowDownToLine, ArrowRight, ArrowUpRight } from 'lucide-react';
+import atlasIcon from '../../../extension/resources/thread-atlas.png';
+import walkthrough from '../../../extension/resources/goal-guardian-walkthrough.png';
+import './Marketing.css';
 
-const highlights = [
-  {
-    title: 'Threads across repos',
-    description: 'Resume work with a single thread context, even when the repo changes.',
-    icon: Waypoints,
-  },
-  {
-    title: 'Audit-first capture',
-    description: 'See exactly what hooks recorded with a transparent local audit log.',
-    icon: FolderGit2,
-  },
-  {
-    title: 'Local-first by default',
-    description: 'No cloud sync until you explicitly enable it in settings.',
-    icon: Sparkles,
-  },
-];
+declare const __ATLAS_DOWNLOAD__: string;
+declare const __ATLAS_VERSION__: string;
+
+const repository = 'https://github.com/khalidsaidi/cursor-thread-atlas';
+const download = __ATLAS_DOWNLOAD__
+  ? `${import.meta.env.BASE_URL}${__ATLAS_DOWNLOAD__}`
+  : `${repository}/releases`;
+
+function DownloadLink({ compact = false }) {
+  return (
+    <a
+      className={`atlas-button ${compact ? 'atlas-button-compact' : ''}`}
+      href={download}
+      download={__ATLAS_DOWNLOAD__ ? true : undefined}
+    >
+      <ArrowDownToLine size={17} aria-hidden="true" />
+      Download VSIX
+    </a>
+  );
+}
 
 export default function Marketing() {
   return (
-    <div className="min-h-screen bg-[radial-gradient(circle_at_top,_hsl(var(--muted))_0%,_hsl(var(--background))_55%)] text-foreground">
-      <header className="mx-auto flex w-full max-w-6xl items-center justify-between px-6 py-6">
-        <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-2xl border bg-white/70 text-sm font-semibold shadow-sm">
-            CTA
-          </div>
-          <div>
-            <p className="text-sm font-semibold">Cursor Thread Atlas</p>
-            <p className="text-xs text-muted-foreground">Threads across projects</p>
-          </div>
-        </div>
-        <div className="flex items-center gap-3">
-          <Badge variant="secondary">Local-first</Badge>
-          <Button asChild size="sm" className="gap-2">
-            <Link to="/app">
-              Open dashboard <ArrowRight className="h-4 w-4" />
-            </Link>
-          </Button>
-        </div>
+    <div className="atlas-site">
+      <header className="atlas-nav atlas-wrap">
+        <a className="atlas-brand" href="#top">
+          <img src={atlasIcon} width="32" height="32" alt="" />
+          Thread Atlas
+        </a>
+        <nav aria-label="Main navigation">
+          <a href="#workflow">Workflow</a>
+          <a href="#install">Install</a>
+          <a href={`${repository}/issues`}>
+            Support <ArrowUpRight size={13} aria-hidden="true" />
+          </a>
+        </nav>
+        <DownloadLink compact />
       </header>
 
-      <main className="mx-auto grid w-full max-w-6xl gap-8 px-6 pb-16 pt-10">
-        <section className="grid gap-6">
-          <div className="flex flex-wrap items-center gap-3 text-xs font-medium uppercase tracking-[0.2em] text-muted-foreground">
-            <span>Threads that travel</span>
-            <span>•</span>
-            <span>Audit you can trust</span>
-          </div>
-          <h1 className="max-w-3xl text-4xl font-semibold leading-tight md:text-5xl">
-            Turn every Cursor chat into a cross-repo thread you can resume anytime.
-          </h1>
-          <p className="max-w-2xl text-base text-muted-foreground md:text-lg">
-            Cursor Thread Atlas keeps your sessions stitched together, with a local audit log and
-            deliberate, graduated enforcement. No secrets. No surprises.
+      <main id="top">
+        <section className="atlas-hero atlas-wrap" aria-labelledby="hero-title">
+          <p className="atlas-version">
+            CURSOR EXTENSION <span /> v{__ATLAS_VERSION__}
           </p>
-          <div className="flex flex-wrap items-center gap-3">
-            <Button size="lg" className="gap-2">
-              Start a thread <ArrowRight className="h-4 w-4" />
-            </Button>
-            <Button variant="outline" size="lg">
-              See how hooks work
-            </Button>
+          <h1 id="hero-title">
+            Pick up where
+            <br className="atlas-hero-break" /> you left off.
+          </h1>
+          <p className="atlas-lede">
+            Link Cursor and Claude Code conversations, save the decision and next action, and return
+            to the original chat whenever you need it.
+          </p>
+          <div className="atlas-actions">
+            <DownloadLink />
+            <a className="atlas-text-link" href="#install">
+              Installation guide <ArrowRight size={16} aria-hidden="true" />
+            </a>
+          </div>
+
+          <figure className="atlas-capture">
+            <a href={walkthrough} aria-label="View the full-size Thread Atlas screenshot">
+              <img
+                src={walkthrough}
+                width="2050"
+                height="1000"
+                alt="Thread Atlas in Cursor showing Goal Guardian documentation verification, its saved decision and next action, and both linked conversations."
+              />
+            </a>
+            <figcaption>
+              Thread Atlas v{__ATLAS_VERSION__} with sample data from the Goal Guardian walkthrough.
+            </figcaption>
+          </figure>
+        </section>
+
+        <section id="workflow" className="atlas-section atlas-wrap">
+          <div className="atlas-section-intro">
+            <h2>
+              Two conversations.
+              <br />
+              One piece of work.
+            </h2>
+            <p>
+              The Goal Guardian documentation review spanned{' '}
+              <strong>Goal Guardian commit review</strong> in Cursor and{' '}
+              <strong>Repo main ideas vs intent</strong> in Claude Code.
+            </p>
+          </div>
+          <ol className="atlas-workflow">
+            <li>
+              <h3>Link both conversations</h3>
+              <p>
+                Choose <strong>Open Thread Details</strong>, then <strong>Link Conversation</strong>
+                . Keep both under <strong>Goal Guardian documentation verification</strong>.
+              </p>
+            </li>
+            <li>
+              <h3>Save what comes next</h3>
+              <p>
+                Use <strong>Edit Work</strong> to record the decision to use current{' '}
+                <code>main</code> for release claims and the next check for platform and real-model
+                evidence.
+              </p>
+            </li>
+            <li>
+              <h3>Resume or hand off</h3>
+              <p>
+                Find the work in <strong>Search</strong> and reopen either original from{' '}
+                <strong>Sessions</strong>. <strong>Copy Recap</strong> carries saved notes and
+                source references into a fresh chat.
+              </p>
+            </li>
+          </ol>
+        </section>
+
+        <section id="install" className="atlas-install">
+          <div className="atlas-wrap atlas-install-grid">
+            <div>
+              <h2>Install in Cursor</h2>
+              <ol>
+                <li>
+                  Download the <code>.vsix</code> file.
+                </li>
+                <li>
+                  Run <strong>Extensions: Install from VSIX…</strong> in Cursor’s Command Palette
+                  and select the file.
+                </li>
+                <li>
+                  Open <strong>Thread Atlas</strong> in the Activity Bar. Open{' '}
+                  <strong>History Sources</strong> and choose <strong>Refresh Local History</strong>
+                  .
+                </li>
+              </ol>
+              <DownloadLink />
+            </div>
+            <div>
+              <h3>Supported history</h3>
+              <dl>
+                <dt>Cursor</dt>
+                <dd>
+                  Completed conversations from a supported local history index. Reopen from the
+                  original Cursor workspace.
+                </dd>
+                <dt>Claude Code Desktop on Windows</dt>
+                <dd>
+                  Completed, unarchived sessions from local profiles, including WSL sessions opened
+                  from the Windows app.
+                </dd>
+                <dt>Earlier Thread Atlas records</dt>
+                <dd>
+                  Saved history and recaps. Original sessions can open when Atlas can match them to
+                  an available source.
+                </dd>
+              </dl>
+              <p>
+                <strong>History Sources</strong> shows what’s available and the last successful
+                refresh for each source.
+              </p>
+            </div>
           </div>
         </section>
 
-        <section className="grid gap-4 md:grid-cols-3">
-          {highlights.map(({ title, description, icon: Icon }) => (
-            <Card key={title} className="border bg-white/70 shadow-sm">
-              <CardHeader className="space-y-3">
-                <div className="flex h-10 w-10 items-center justify-center rounded-xl border bg-background">
-                  <Icon className="h-5 w-5" />
-                </div>
-                <CardTitle className="text-lg">{title}</CardTitle>
-                <CardDescription>{description}</CardDescription>
-              </CardHeader>
-              <CardContent>
-                <Badge variant="outline">Soon</Badge>
-              </CardContent>
-            </Card>
-          ))}
+        <section className="atlas-section atlas-wrap atlas-data" aria-labelledby="data-title">
+          <h2 id="data-title">Your archive stays local.</h2>
+          <p>
+            Atlas imports when you choose <strong>Refresh</strong> and reads Cursor history in
+            read-only mode. It stores titles, session references, short excerpts, and saved work in
+            Cursor’s local extension storage. <strong>Copy Recap</strong> puts text on your
+            clipboard for you to review and share.
+          </p>
         </section>
       </main>
+
+      <footer className="atlas-footer atlas-wrap">
+        <span>Thread Atlas</span>
+        <a href={repository}>
+          Source on GitHub <ArrowUpRight size={14} aria-hidden="true" />
+        </a>
+        <a href={`${repository}/releases`}>
+          Releases <ArrowUpRight size={14} aria-hidden="true" />
+        </a>
+        <a href={`${repository}/issues`}>
+          Report an issue <ArrowUpRight size={14} aria-hidden="true" />
+        </a>
+      </footer>
     </div>
   );
 }

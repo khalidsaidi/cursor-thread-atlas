@@ -1,10 +1,9 @@
-import { createBrowserRouter, RouterProvider } from 'react-router-dom';
-import Dashboard from '@/routes/Dashboard';
+import { createBrowserRouter, Navigate, RouterProvider } from 'react-router-dom';
 import Marketing from '@/routes/Marketing';
 
 const router = createBrowserRouter([
   { path: '/', element: <Marketing /> },
-  { path: '/app', element: <Dashboard /> },
+  { path: '/app', element: <Navigate to="/" replace /> },
 ]);
 
 function App() {

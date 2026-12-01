@@ -125,10 +125,6 @@ importers:
         version: 7.3.1(@types/node@24.10.9)(jiti@1.21.7)
 
   apps/extension:
-    dependencies:
-      sql.js:
-        specifier: ^1.13.0
-        version: 1.13.0
     devDependencies:
       '@types/mocha':
         specifier: ^10.0.10
@@ -2646,9 +2642,6 @@ packages:
 
   sprintf-js@1.0.3:
     resolution: {integrity: sha512-D9cPgkvLlV3t3IzL0D0YLvGA9Ahk4PcvVwUbN0dSGr1aP0Nrt4AEnTUbuGvquEC0mA64Gqt1fzirlRs5ibXx8g==}
-
-  sql.js@1.13.0:
-    resolution: {integrity: sha512-RJbVP1HRDlUUXahJ7VMTcu9Rm1Nzw+EBpoPr94vnbD4LwR715F3CcxE2G2k45PewcaZ57pjetYa+LoSJLAASgA==}
 
   stackback@0.0.2:
     resolution: {integrity: sha512-1XMJE5fQo1jGH6Y/7ebnwPOBEkIEnT4QF32d5R1+VXdXveM0IBMJt8zfaxX1P3QhVwrYe+576+jkANtSS2mBbw==}
@@ -5675,8 +5668,6 @@ snapshots:
   spdx-license-ids@3.0.22: {}
 
   sprintf-js@1.0.3: {}
-
-  sql.js@1.13.0: {}
 
   stackback@0.0.2: {}
 
