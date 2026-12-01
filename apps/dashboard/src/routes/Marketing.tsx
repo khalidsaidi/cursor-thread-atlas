@@ -77,9 +77,9 @@ export default function Marketing() {
               piece of work.
             </h2>
             <p>
-              Three sample threads appear under sample-app, <strong>Fix CSV export</strong>,{' '}
-              <strong>Add a download preview</strong>, and <strong>Update empty-state copy</strong>.
-              Open the thread you’re working on to see its context.
+              The example shows <strong>Fix CSV export</strong>,{' '}
+              <strong>Add a download preview</strong>, and <strong>Update empty-state copy</strong>{' '}
+              under <code>sample-app</code>. Open the thread you’re working on to see its context.
             </p>
           </div>
           <ol className="atlas-workflow">

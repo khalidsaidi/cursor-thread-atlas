@@ -4,7 +4,7 @@ Find and resume threads across Cursor, Claude Code, Codex, and Grok Build. A thr
 
 ## Find your thread and pick up the work
 
-Three sample threads appear under `sample-app`, **Fix CSV export**, **Add a download preview**, and **Update empty-state copy**. Open **Fix CSV export** to see the Cursor investigation, the Claude Code review, and the saved decision and next test.
+The example shows **Fix CSV export**, **Add a download preview**, and **Update empty-state copy** under `sample-app`. Open **Fix CSV export** to see the Cursor investigation, the Claude Code review, and the saved decision and next test.
 
 Use **Search** to find a thread by title. Reopen an original conversation from **Sessions**, or use **Copy Recap** to carry that thread’s context into a fresh chat.
 
