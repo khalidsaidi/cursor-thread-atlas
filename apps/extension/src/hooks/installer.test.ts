@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -44,20 +44,17 @@ describe('installHooks', () => {
 });
 
 describe('getDefaultHooksPath', () => {
-  const originalHome = process.env.HOME;
-  const originalAppData = process.env.APPDATA;
-
   async function withTempHome(
     fn: (homeDir: string) => Promise<void>,
   ): Promise<void> {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'thread-atlas-home-'));
-    process.env.HOME = tempDir;
-    process.env.APPDATA = '';
+    const homeLookup = vi.spyOn(os, 'homedir').mockReturnValue(tempDir);
+    vi.stubEnv('APPDATA', '');
     try {
       await fn(tempDir);
     } finally {
-      process.env.HOME = originalHome;
-      process.env.APPDATA = originalAppData;
+      homeLookup.mockRestore();
+      vi.unstubAllEnvs();
       await fs.rm(tempDir, { recursive: true, force: true });
     }
   }
@@ -78,7 +75,12 @@ describe('getDefaultHooksPath', () => {
 
   it('falls back to cursor user dir when cursor-server is absent', async () => {
     await withTempHome(async (homeDir) => {
-      const cursorUserDir = path.join(homeDir, '.config', 'Cursor', 'User');
+      const configDir = process.platform === 'win32'
+        ? path.join(homeDir, 'AppData', 'Roaming')
+        : process.platform === 'darwin'
+          ? path.join(homeDir, 'Library', 'Application Support')
+          : path.join(homeDir, '.config');
+      const cursorUserDir = path.join(configDir, 'Cursor', 'User');
       await fs.mkdir(cursorUserDir, { recursive: true });
 
       const selected = await getDefaultHooksPath();
