@@ -45,9 +45,8 @@ export default function Marketing() {
             <br className="atlas-hero-break" /> Pick up the work.
           </h1>
           <p className="atlas-lede">
-            Find and resume threads across Cursor, Claude Code, Codex, and Grok Build. Each thread
-            keeps related conversations, decisions, and next actions together, even when the work
-            spans projects.
+            Open your project, find the thread you were working on, and reopen the original chat.
+            Copy a recap when you want to continue in a fresh chat.
           </p>
           <div className="atlas-actions">
             <DownloadLink />
@@ -71,39 +70,31 @@ export default function Marketing() {
 
         <section id="workflow" className="atlas-section atlas-wrap">
           <div className="atlas-section-intro">
-            <h2>
-              A thread for each
-              <br />
-              piece of work.
-            </h2>
+            <h2>Pick up where you left off</h2>
             <p>
-              The example shows <strong>Fix CSV export</strong>,{' '}
-              <strong>Add a download preview</strong>, and <strong>Update empty-state copy</strong>{' '}
-              under <code>sample-app</code>. Open the thread you’re working on to see its context.
+              Back in <code>sample-app</code> to finish <strong>Fix CSV export</strong>? Open that
+              thread to see the investigation, review, and next test together.
             </p>
           </div>
           <ol className="atlas-workflow">
             <li>
-              <h3>Group related conversations</h3>
+              <h3>Find the thread</h3>
               <p>
-                Choose <strong>Open Thread Details</strong>, then <strong>Link Conversation</strong>
-                . Group the Cursor investigation and Claude Code review under{' '}
-                <strong>Fix CSV export</strong>.
+                Expand your project in the sidebar or use <strong>Search</strong> to find the title.
               </p>
             </li>
             <li>
-              <h3>Save what comes next</h3>
+              <h3>Reopen the original chat</h3>
               <p>
-                Use <strong>Edit Work</strong> to save the decision to use the existing CSV writer
-                and the next test for fields containing commas and newlines.
+                If the thread has several conversations, choose the one you want from{' '}
+                <strong>Sessions</strong>.
               </p>
             </li>
             <li>
-              <h3>Resume or hand off</h3>
+              <h3>Continue in a fresh chat</h3>
               <p>
-                Find the thread in <strong>Search</strong> and reopen either original from{' '}
-                <strong>Sessions</strong>. <strong>Copy Recap</strong> carries saved notes and
-                source references into a fresh chat.
+                Use <strong>Copy Recap</strong> to bring the thread’s decisions and next action with
+                you.
               </p>
             </li>
           </ol>

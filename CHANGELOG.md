@@ -2,9 +2,13 @@
 
 ## [Unreleased]
 
+## [0.0.60]
+
+- Lead with the everyday workflow of finding a thread and picking up where you left off.
+
 ## [0.0.59]
 
-- Clarify that a thread can span projects and that the sidebar groups threads by project.
+- Clarify how Thread Atlas displays threads in the sidebar.
 
 ## [0.0.58]
 

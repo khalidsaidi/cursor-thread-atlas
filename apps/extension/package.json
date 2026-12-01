@@ -1,8 +1,8 @@
 {
   "name": "cursor-thread-atlas",
   "displayName": "Cursor Thread Atlas",
-  "description": "Find and resume threads across Cursor, Claude Code, Codex, and Grok Build. Packages for Windows, macOS, and Linux on x64 and ARM64.",
-  "version": "0.0.59",
+  "description": "Find the thread you were working on and pick up where you left off. Supports Cursor, Claude Code, Codex, and Grok Build.",
+  "version": "0.0.60",
   "icon": "resources/thread-atlas.png",
   "keywords": ["chat history", "claude code", "cursor", "codex", "grok build", "handoff"],
   "publisher": "khalidsaidi",
@@ -328,7 +328,7 @@
     "viewsWelcome": [
       {
         "view": "threadAtlasView",
-        "contents": "Find a thread and pick up the work. Refresh to import completed local conversations into Thread Atlas.\n[Refresh local history](command:threadAtlas.refresh)\n[History Sources](command:threadAtlas.historySources)"
+        "contents": "Refresh to bring in your completed conversations. Open your project and pick the thread you want to continue.\n[Refresh local history](command:threadAtlas.refresh)\n[History Sources](command:threadAtlas.historySources)"
       }
     ]
   },

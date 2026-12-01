@@ -1,12 +1,12 @@
 # Thread Atlas
 
-Find and resume threads across Cursor, Claude Code, Codex, and Grok Build. A thread brings together related conversations, decisions, and next actions for one piece of work. The sidebar groups threads by project and can show a thread under several projects or under **No project**.
+Find the thread you were working on and pick up where you left off. Open your project in the Thread Atlas sidebar, choose a thread by title, and reopen the original chat. Use **Copy Recap** to bring your decisions and next action into a fresh chat.
 
 ## Find your thread and pick up the work
 
-The example shows **Fix CSV export**, **Add a download preview**, and **Update empty-state copy** under `sample-app`. Open **Fix CSV export** to see the Cursor investigation, the Claude Code review, and the saved decision and next test.
+Say you’re back in `sample-app` to finish **Fix CSV export**. Choose that thread to see where you left off. It keeps the Cursor investigation, the Claude Code review, and your next test together.
 
-Use **Search** to find a thread by title. Reopen an original conversation from **Sessions**, or use **Copy Recap** to carry that thread’s context into a fresh chat.
+When a thread has several conversations, choose the one you want from **Sessions**. You can also use **Search** to find a thread by title.
 
 ![Thread Atlas showing three threads under sample-app and the saved decisions, next action, and linked conversations for Fix CSV export.](apps/extension/resources/thread-atlas-walkthrough.png)
 
